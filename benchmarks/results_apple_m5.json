@@ -1,0 +1,70 @@
+{
+  "cpu": "Apple M5",
+  "ncpu": 10,
+  "binary_bytes": {
+    "silicon_stagdid": 33148,
+    "c_stagdid": 50824,
+    "c_stagdid_mt": 50992
+  },
+  "mpdta_drimp_b9999": {
+    "silicon_arm64": {
+      "e2e_ms": 10.767,
+      "compute_ms": 6.947,
+      "rss_mib": 1.62
+    },
+    "c_o3_1core": {
+      "e2e_ms": 16.336,
+      "compute_ms": 12.306,
+      "rss_mib": 1.67
+    },
+    "c_o3_mt": {
+      "e2e_ms": 7.165,
+      "compute_ms": 3.276,
+      "rss_mib": 1.97
+    },
+    "python_numpy": {
+      "e2e_ms": 68.147,
+      "compute_ms": 13.019,
+      "rss_mib": 82.12
+    }
+  },
+  "mpdta_bjs24": {
+    "silicon_arm64": {
+      "e2e_ms": 4.343,
+      "compute_ms": 0.318,
+      "rss_mib": 1.5
+    },
+    "c_o3_1core": {
+      "e2e_ms": 4.246,
+      "compute_ms": 0.259,
+      "rss_mib": 1.53
+    },
+    "python_numpy": {
+      "e2e_ms": 54.159,
+      "compute_ms": 1.542,
+      "rss_mib": 29.89
+    }
+  },
+  "baci_wto_60k_drimp_b9999": {
+    "silicon_arm64": {
+      "e2e_ms": 122.777,
+      "compute_ms": 116.928,
+      "rss_mib": 6.36
+    },
+    "c_o3_1core": {
+      "e2e_ms": 289.039,
+      "compute_ms": 284.235,
+      "rss_mib": 6.44
+    },
+    "c_o3_mt": {
+      "e2e_ms": 66.488,
+      "compute_ms": 62.402,
+      "rss_mib": 7.45
+    },
+    "python_numpy": {
+      "e2e_ms": 175.463,
+      "compute_ms": 120.667,
+      "rss_mib": 345.31
+    }
+  }
+}

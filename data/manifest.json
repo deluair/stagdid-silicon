@@ -1,0 +1,52 @@
+{
+  "schema": "stagdid-silicon-manifest-v1",
+  "binary_format": "C2SDID01",
+  "files": [
+    {
+      "file": "data/mpdta_csdid.bin",
+      "size_bytes": 28128,
+      "sha256": "8e0420750fe806e5f7a20a870b6750f4b1d9a6c7b6df75770ebdceb7e8bde065",
+      "N_units": 500,
+      "T_periods": 5,
+      "N_rows": 2500,
+      "K_covs": 1,
+      "n_cohorts": 3,
+      "n_att_gt_cells": 12,
+      "B_boot": 9999,
+      "seed": 42,
+      "default_flags": 2,
+      "source": "Callaway & Sant'Anna (2021) mpdta: 500 US counties x 5 years (2003-2007), QWI county teen employment (lemp) & US Census log population (lpop), from https://friosavila.github.io/playingwithstata/drdid/mpdta.dta",
+      "role": "Canonical parity oracle benchmark (verified against StataNow SE csdid 1.81 & did_imputation)"
+    },
+    {
+      "file": "data/baci_wto_60k.bin",
+      "size_bytes": 528288,
+      "sha256": "c1af8267664469ae833d447b495f75aaf9d6c9f34c9392272758fc892640b813",
+      "N_units": 3000,
+      "T_periods": 20,
+      "N_rows": 60000,
+      "K_covs": 1,
+      "n_cohorts": 8,
+      "n_att_gt_cells": 152,
+      "B_boot": 9999,
+      "seed": 42,
+      "default_flags": 2,
+      "source": "Real CEPII BACI HS92 bilateral trade panel (2004-2023, 3,000 balanced country pairs x 20 years = 60,000 rows) paired with official WTO member accession years (2005, 2007, 2008, 2012, 2013, 2014, 2015, 2016); y = log(v_prev + v_new), x0 = log(1 + n_continuing_2004).",
+      "role": "Large-scale multi-cohort panel throughput & B=9,999 multiplier bootstrap benchmark"
+    },
+    {
+      "file": "data/mpdta_raw.csv",
+      "size_bytes": 129714,
+      "sha256": "223fa9b928df0217e6d89b1c09bbf929a63112bb78e949de95a782d6106269ba",
+      "source": "Exported directly from https://friosavila.github.io/playingwithstata/drdid/mpdta.dta",
+      "role": "Primary-source canonical CSV for mpdta parity"
+    },
+    {
+      "file": "data/mpdta_stata_oracle.json",
+      "size_bytes": 10102,
+      "sha256": "c04d0161b74c2fa7853a975c8277e12567885b495339376c5acb845483736fcd",
+      "source": "StataNow SE csdid v1.81 & did_imputation (Nov 22, 2023) live 17-digit outputs on mpdta.dta",
+      "role": "Exact 17-digit parity verification oracle"
+    }
+  ]
+}
