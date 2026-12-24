@@ -1,9 +1,12 @@
 /*
- * Matched C -O3 -mcpu=native single-thread baseline for stagdid-silicon.
+ * Matched C -O3 -mcpu=native 1x4 scalar-tiled single-thread baseline for stagdid-silicon.
  * Implements exact Callaway-Sant'Anna (2021) (uncond, reg, drimp; never-treated
  * and not-yet-treated; dynamic event study + simple aggregation + analytic IF SEs
  * + Rademacher/Mammen multiplier bootstrap) and Borusyak-Jaravel-Spiess (2024)
  * imputation DiD on C2SDID01 binary datasets.
+ *
+ * Compute timer starts after input mmap and workspace allocation, and stops before
+ * output formatting and free/munmap, matching silicon_stagdid's exact boundary.
  */
 
 #include <fcntl.h>
@@ -18,9 +21,17 @@
 #include <unistd.h>
 
 #define MAGIC_U64 0x3130444944533243ULL /* "C2SDID01" little-endian */
-#define MAMMEN_THRESH 0xB955889E2A5C4834ULL
+/* Exact 64-bit threshold for Mammen probability p = (1 + 1/sqrt(5)) / 2:
+ * round(p * 2^64) = 13348189408090370667 = 0xB93E4B8B7FDBB26B (err = 1.14e-20) */
+#define MAMMEN_THRESH 0xB93E4B8B7FDBB26BULL
 #define MAMMEN_LO (-0.61803398874989484820)
 #define MAMMEN_HI (1.61803398874989484820)
+
+#define MAX_K_COVS 15ULL
+#define MAX_N_UNITS 1000000ULL
+#define MAX_T_PERIODS 10000ULL
+#define MAX_N_COHORTS 1000ULL
+#define MAX_B_BOOT 10000000ULL
 
 typedef struct {
     uint64_t magic;
@@ -46,6 +57,19 @@ static inline double now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
 }
 
+static int validate_header(const Header *h, size_t file_size, uint64_t B_boot) {
+    if (h->magic != MAGIC_U64) return 4;
+    if (h->N == 0 || h->N > MAX_N_UNITS) return 5;
+    if (h->T < 2 || h->T > MAX_T_PERIODS) return 5;
+    if (h->K > MAX_K_COVS) return 5;
+    if (h->n_cohorts == 0 || h->n_cohorts > MAX_N_COHORTS) return 5;
+    if (B_boot > MAX_B_BOOT) return 5;
+    uint64_t words = h->T + h->n_cohorts + h->N + h->T * h->N + h->K * h->N;
+    uint64_t expected = sizeof(Header) + words * sizeof(uint64_t);
+    if ((uint64_t)file_size < expected) return 5;
+    return 0;
+}
+
 static int solve_linear(int p, double *A, double *b, double *x) {
     double aug[16][17];
     for (int i = 0; i < p; i++) {
@@ -62,7 +86,7 @@ static int solve_linear(int p, double *A, double *b, double *x) {
                 piv = r;
             }
         }
-        if (maxv < 1e-18) return -1;
+        if (!(maxv >= 1e-18)) return -1;
         if (piv != col) {
             for (int j = col; j <= p; j++) {
                 double tmp = aug[col][j];
@@ -100,7 +124,7 @@ static int invert_matrix(int p, const double *A, double *Ainv) {
                 piv = r;
             }
         }
-        if (maxv < 1e-18) return -1;
+        if (!(maxv >= 1e-18)) return -1;
         if (piv != col) {
             for (int j = 0; j < 2 * p; j++) {
                 double tmp = aug[col][j];
@@ -127,15 +151,32 @@ static int cmp_double(const void *a, const void *b) {
     return (da > db) - (da < db);
 }
 
-static void run_bjs(
-    size_t N, size_t T, const int64_t *t_vals, const int64_t *g_unit, const double *Y,
-    uint64_t flags, double t0_ms
+static int run_bjs(
+    size_t N, size_t T, size_t n_cohorts, const int64_t *t_vals,
+    const int64_t *cohort_vals, const int64_t *g_unit, const double *Y,
+    uint64_t flags
 ) {
     uint8_t *unt = (uint8_t *)calloc(N * T, 1);
     size_t *cnt_i = (size_t *)calloc(N, sizeof(size_t));
     size_t *cnt_t = (size_t *)calloc(T, sizeof(size_t));
     double *alpha = (double *)calloc(N, sizeof(double));
     double *lam = (double *)calloc(T, sizeof(double));
+    double *tau = (double *)malloc(N * T * sizeof(double));
+    double *eps = (double *)calloc(N * T, sizeof(double));
+    double *rhs_i = (double *)malloc(N * sizeof(double));
+    double *rhs_t = (double *)malloc(T * sizeof(double));
+    double *a_w = (double *)malloc(N * sizeof(double));
+    double *b_w = (double *)malloc(T * sizeof(double));
+    double *w_mat = (double *)malloc(N * T * sizeof(double));
+    size_t max_es_cap = 2 * T + 4;
+    double *es_att = (double *)calloc(max_es_cap, sizeof(double));
+    double *es_se = (double *)calloc(max_es_cap, sizeof(double));
+    if (!unt || !cnt_i || !cnt_t || !alpha || !lam || !tau || !eps ||
+        !rhs_i || !rhs_t || !a_w || !b_w || !w_mat || !es_att || !es_se) {
+        return 3;
+    }
+
+    double t0_ms = now_ms();
 
     size_t n_treated = 0;
     int64_t max_e = -1;
@@ -154,11 +195,15 @@ static void run_bjs(
             }
         }
     }
+    if (n_treated == 0) return 6;
+    for (size_t i = 0; i < N; i++) {
+        if (cnt_i[i] == 0) return 6;
+    }
 
+    double last_diff = 0.0;
     for (int iter = 0; iter < 500; iter++) {
         double max_diff = 0.0;
         for (size_t i = 0; i < N; i++) {
-            if (cnt_i[i] == 0) continue;
             double s = 0.0;
             for (size_t t = 0; t < T; t++) {
                 if (unt[t * N + i]) s += Y[t * N + i] - lam[t];
@@ -182,11 +227,11 @@ static void run_bjs(
         double sh = lam[0];
         for (size_t t = 0; t < T; t++) lam[t] -= sh;
         for (size_t i = 0; i < N; i++) alpha[i] += sh;
+        last_diff = max_diff;
         if (max_diff < 1e-14) break;
     }
+    if (last_diff >= 1e-10) return 7;
 
-    double *tau = (double *)malloc(N * T * sizeof(double));
-    double *eps = (double *)calloc(N * T, sizeof(double));
     double sum_all = 0.0;
     for (size_t t = 0; t < T; t++) {
         for (size_t i = 0; i < N; i++) {
@@ -199,17 +244,8 @@ static void run_bjs(
     double att_all = sum_all / (double)n_treated;
 
     /* Cohort-time demeaned treated residuals for BJS Theorem 3 conservative SE */
-    int64_t uniq_g[64];
-    size_t n_ug = 0;
-    for (size_t i = 0; i < N; i++) {
-        int64_t gi = g_unit[i];
-        if (gi <= 0) continue;
-        int found = 0;
-        for (size_t k = 0; k < n_ug; k++) if (uniq_g[k] == gi) { found = 1; break; }
-        if (!found && n_ug < 64) uniq_g[n_ug++] = gi;
-    }
-    for (size_t k = 0; k < n_ug; k++) {
-        int64_t g = uniq_g[k];
+    for (size_t k = 0; k < n_cohorts; k++) {
+        int64_t g = cohort_vals[k];
         for (size_t t = 0; t < T; t++) {
             if (t_vals[t] < g) continue;
             double s = 0.0;
@@ -224,16 +260,8 @@ static void run_bjs(
         }
     }
 
-    /* Helper lambda-style weight solve for SE */
-    double *rhs_i = (double *)malloc(N * sizeof(double));
-    double *rhs_t = (double *)malloc(T * sizeof(double));
-    double *a_w = (double *)malloc(N * sizeof(double));
-    double *b_w = (double *)malloc(T * sizeof(double));
-    double *w_mat = (double *)malloc(N * T * sizeof(double));
-
     size_t n_es = (max_e >= 0) ? (size_t)(max_e + 1) : 0;
-    double *es_att = (double *)calloc(n_es + 1, sizeof(double));
-    double *es_se = (double *)calloc(n_es + 1, sizeof(double));
+    double se_overall = 0.0;
 
     for (size_t target = 0; target <= n_es; target++) {
         memset(w_mat, 0, N * T * sizeof(double));
@@ -269,10 +297,10 @@ static void run_bjs(
         }
         memset(a_w, 0, N * sizeof(double));
         memset(b_w, 0, T * sizeof(double));
+        double w_last_diff = 0.0;
         for (int iter = 0; iter < 500; iter++) {
             double md = 0.0;
             for (size_t i = 0; i < N; i++) {
-                if (cnt_i[i] == 0) continue;
                 double s = 0.0;
                 for (size_t t = 0; t < T; t++) if (unt[t * N + i]) s += b_w[t];
                 double na = (rhs_i[i] - s) / (double)cnt_i[i];
@@ -292,8 +320,10 @@ static void run_bjs(
             double sh = b_w[0];
             for (size_t t = 0; t < T; t++) b_w[t] -= sh;
             for (size_t i = 0; i < N; i++) a_w[i] += sh;
+            w_last_diff = md;
             if (md < 1e-14) break;
         }
+        if (w_last_diff >= 1e-10) return 7;
         double var_sum = 0.0;
         for (size_t i = 0; i < N; i++) {
             double sc = 0.0;
@@ -304,7 +334,7 @@ static void run_bjs(
             var_sum += sc * sc;
         }
         double se_val = sqrt(var_sum);
-        if (target == 0) es_se[n_es] = se_val;
+        if (target == 0) se_overall = se_val;
         else es_se[target - 1] = se_val;
     }
 
@@ -314,12 +344,12 @@ static void run_bjs(
     printf("BOOT_TYPE=%llu\n", (unsigned long long)((flags >> 3) & 1ULL));
     printf("N_UNITS=%zu\n", N);
     printf("T_PERIODS=%zu\n", T);
-    printf("N_COHORTS=%zu\n", n_ug);
+    printf("N_COHORTS=%zu\n", n_cohorts);
     printf("N_CELLS=0\n");
     printf("N_ES=%zu\n", n_es);
     printf("B_BOOT=0\n");
     printf("ATT_SIMPLE=%.17g\n", att_all);
-    printf("SE_SIMPLE=%.17g\n", es_se[n_es]);
+    printf("SE_SIMPLE=%.17g\n", se_overall);
     printf("CBAND_CRIT_ES=0\n");
     printf("COMPUTE_MS=%.17g\n", elapsed_ms);
     for (size_t e = 0; e < n_es; e++) {
@@ -331,6 +361,7 @@ static void run_bjs(
     free(unt); free(cnt_i); free(cnt_t); free(alpha); free(lam);
     free(tau); free(eps); free(rhs_i); free(rhs_t); free(a_w); free(b_w);
     free(w_mat); free(es_att); free(es_se);
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -338,22 +369,28 @@ int main(int argc, char **argv) {
     int fd = open(argv[1], O_RDONLY);
     if (fd < 0) return 2;
     struct stat st;
-    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(Header)) return 2;
+    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(Header)) { close(fd); return 2; }
     void *mem = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (mem == MAP_FAILED) return 3;
 
     const Header *h = (const Header *)mem;
-    if (h->magic != MAGIC_U64) return 4;
-    size_t N = (size_t)h->N;
-    size_t T = (size_t)h->T;
-    size_t K = (size_t)h->K;
-    size_t n_cohorts = (size_t)h->n_cohorts;
     uint64_t B_boot = h->B_boot;
     uint64_t seed = h->seed;
     uint64_t flags = h->flags;
     if (argc >= 3) flags = strtoull(argv[2], NULL, 10);
     if (argc >= 4) B_boot = strtoull(argv[3], NULL, 10);
+
+    int vrc = validate_header(h, (size_t)st.st_size, B_boot);
+    if (vrc != 0) {
+        munmap(mem, (size_t)st.st_size);
+        return vrc;
+    }
+
+    size_t N = (size_t)h->N;
+    size_t T = (size_t)h->T;
+    size_t K = (size_t)h->K;
+    size_t n_cohorts = (size_t)h->n_cohorts;
 
     const uint8_t *p = (const uint8_t *)mem + sizeof(Header);
     const int64_t *t_vals = (const int64_t *)p;
@@ -366,25 +403,25 @@ int main(int argc, char **argv) {
     p += T * N * sizeof(double);
     const double *X = (const double *)p;
 
-    double t0_ms = now_ms();
-
     uint64_t est = flags & 3ULL;
     uint64_t notyet = (flags >> 2) & 1ULL;
     uint64_t boot_type = (flags >> 3) & 1ULL;
 
     if (est == 3) {
-        run_bjs(N, T, t_vals, g_unit, Y, flags, t0_ms);
+        int rc = run_bjs(N, T, n_cohorts, t_vals, cohort_vals, g_unit, Y, flags);
         munmap(mem, (size_t)st.st_size);
-        return 0;
+        return rc;
     }
 
     size_t M = n_cohorts * (T - 1);
     int P_dim = (est == 0) ? 1 : (int)(K + 1);
     size_t N_pad = (N + 1) & ~1ULL;
+    size_t max_es_cap = 2 * T + 4;
 
+    /* Allocate all working buffers before starting the compute timer (matching silicon_stagdid) */
     double *att_gt = (double *)calloc(M, sizeof(double));
     double *se_gt = (double *)calloc(M, sizeof(double));
-    double *inf_gt = (double *)calloc(M * N_pad, sizeof(double)); /* [m * N_pad + i] */
+    double *inf_gt = (double *)calloc(M * N_pad, sizeof(double));
     int64_t *cell_g = (int64_t *)malloc(M * sizeof(int64_t));
     int64_t *cell_t = (int64_t *)malloc(M * sizeof(int64_t));
     double *dY = (double *)malloc(N * sizeof(double));
@@ -392,14 +429,29 @@ int main(int argc, char **argv) {
     double *w_ipt = (double *)malloc(N * sizeof(double));
     uint8_t *G_ind = (uint8_t *)malloc(N);
     uint8_t *C_ind = (uint8_t *)malloc(N);
+    double *cohort_p = (double *)calloc(n_cohorts, sizeof(double));
+    double *if_simple = (double *)calloc(N, sizeof(double));
+    int64_t *es_vals = (int64_t *)malloc(max_es_cap * sizeof(int64_t));
+    double *att_es = (double *)calloc(max_es_cap, sizeof(double));
+    double *se_es = (double *)calloc(max_es_cap, sizeof(double));
+    double *psi_es = (double *)calloc(max_es_cap * N_pad, sizeof(double));
+    double *W = (double *)calloc(4 * N_pad, sizeof(double));
+    double *sup_t = (double *)malloc(((size_t)B_boot + 4) * sizeof(double));
+    if (!att_gt || !se_gt || !inf_gt || !cell_g || !cell_t || !dY || !m0 || !w_ipt ||
+        !G_ind || !C_ind || !cohort_p || !if_simple || !es_vals || !att_es || !se_es ||
+        !psi_es || !W || !sup_t) {
+        munmap(mem, (size_t)st.st_size);
+        return 3;
+    }
 
+    double t0_ms = now_ms();
     double invN = 1.0 / (double)N;
 
     /* Precompute cohort probabilities P(G = g) */
-    double *cohort_p = (double *)calloc(n_cohorts, sizeof(double));
     for (size_t c = 0; c < n_cohorts; c++) {
         size_t cnt = 0;
         for (size_t i = 0; i < N; i++) if (g_unit[i] == cohort_vals[c]) cnt++;
+        if (cnt == 0) return 6;
         cohort_p[c] = (double)cnt * invN;
     }
 
@@ -410,11 +462,12 @@ int main(int argc, char **argv) {
         double inv_pG = 1.0 / pG;
         for (size_t i = 0; i < N; i++) G_ind[i] = (g_unit[i] == g) ? 1 : 0;
 
-        /* Find base index for g - 1 */
-        size_t g_base_ti = 0;
+        /* Find base index for g - 1 (error if absent) */
+        size_t g_base_ti = T;
         for (size_t ti = 0; ti < T; ti++) {
             if (t_vals[ti] == g - 1) { g_base_ti = ti; break; }
         }
+        if (g_base_ti == T) return 6;
 
         for (size_t ti = 1; ti < T; ti++) {
             int64_t tv = t_vals[ti];
@@ -433,12 +486,12 @@ int main(int argc, char **argv) {
                 C_ind[i] = is_c;
                 nC += is_c;
             }
+            if (nC == 0) return 6;
             double pC = (double)nC * invN;
             double inv_pC = 1.0 / pC;
             double *inf_m = inf_gt + cell_idx * N_pad;
 
             if (est == 0 || K == 0) {
-                /* Unconditional CS21 */
                 double sG = 0.0, sC = 0.0;
                 for (size_t i = 0; i < N; i++) {
                     if (G_ind[i]) sG += dY[i];
@@ -458,7 +511,6 @@ int main(int argc, char **argv) {
                 }
                 se_gt[cell_idx] = sqrt((ss * invN) * invN);
             } else if (est == 1) {
-                /* Regression adjustment (method(reg)) */
                 double XtX[256] = {0}, Xty[16] = {0}, beta[16] = {0}, M1[16] = {0};
                 double EXX[256] = {0}, EXX_inv[256] = {0}, proj[16] = {0};
                 for (size_t i = 0; i < N; i++) {
@@ -481,9 +533,8 @@ int main(int argc, char **argv) {
                     M1[a] *= invN;
                     for (int b = 0; b < P_dim; b++) EXX[a * P_dim + b] = XtX[a * P_dim + b] * invN;
                 }
-                solve_linear(P_dim, XtX, Xty, beta);
-                invert_matrix(P_dim, EXX, EXX_inv);
-                /* proj = EXX_inv * M1 */
+                if (solve_linear(P_dim, XtX, Xty, beta) != 0) return 6;
+                if (invert_matrix(P_dim, EXX, EXX_inv) != 0) return 6;
                 for (int a = 0; a < P_dim; a++) {
                     double s = 0.0;
                     for (int b = 0; b < P_dim; b++) s += EXX_inv[a * P_dim + b] * M1[b];
@@ -513,8 +564,8 @@ int main(int argc, char **argv) {
                 }
                 se_gt[cell_idx] = sqrt((ss * invN) * invN);
             } else {
-                /* Improved Doubly-Robust (Sant'Anna & Zhao 2020 DRIMP: IPT + WLS) */
                 double gamma[16] = {0};
+                double last_maxs = 0.0;
                 for (int iter = 0; iter < 50; iter++) {
                     double grad[16] = {0}, H[256] = {0}, step[16] = {0};
                     for (size_t i = 0; i < N; i++) {
@@ -538,15 +589,16 @@ int main(int argc, char **argv) {
                             }
                         }
                     }
-                    /* H is positive definite (-Hessian), so gamma += H^{-1} grad */
-                    if (solve_linear(P_dim, H, grad, step) != 0) break;
+                    if (solve_linear(P_dim, H, grad, step) != 0) return 6;
                     double maxs = 0.0;
                     for (int a = 0; a < P_dim; a++) {
                         gamma[a] += step[a];
                         if (fabs(step[a]) > maxs) maxs = fabs(step[a]);
                     }
+                    last_maxs = maxs;
                     if (maxs < 1e-13) break;
                 }
+                if (last_maxs >= 1e-10) return 7;
                 double sum_wC = 0.0;
                 double XtWX[256] = {0}, XtWy[16] = {0}, beta[16] = {0};
                 for (size_t i = 0; i < N; i++) {
@@ -569,7 +621,8 @@ int main(int argc, char **argv) {
                         for (int b = 0; b < P_dim; b++) XtWX[a * P_dim + b] += wi * xi[a] * xi[b];
                     }
                 }
-                solve_linear(P_dim, XtWX, XtWy, beta);
+                if (!(sum_wC > 0.0)) return 6;
+                if (solve_linear(P_dim, XtWX, XtWy, beta) != 0) return 6;
                 double inv_mean_wC = (double)N / sum_wC;
                 double mean_eta_t = 0.0, mean_eta_c = 0.0;
                 for (size_t i = 0; i < N; i++) {
@@ -601,19 +654,13 @@ int main(int argc, char **argv) {
     /* Simple Overall Aggregation (post-treatment cells t >= g) */
     double S_pg_simple = 0.0;
     for (size_t m = 0; m < M; m++) {
-        if (cell_t[m] >= cell_g[m]) {
-            size_t c = m / (T - 1);
-            S_pg_simple += cohort_p[c];
-        }
+        if (cell_t[m] >= cell_g[m]) S_pg_simple += cohort_p[m / (T - 1)];
     }
+    if (!(S_pg_simple > 0.0)) return 6;
     double att_simple = 0.0;
     for (size_t m = 0; m < M; m++) {
-        if (cell_t[m] >= cell_g[m]) {
-            size_t c = m / (T - 1);
-            att_simple += (cohort_p[c] / S_pg_simple) * att_gt[m];
-        }
+        if (cell_t[m] >= cell_g[m]) att_simple += (cohort_p[m / (T - 1)] / S_pg_simple) * att_gt[m];
     }
-    double *if_simple = (double *)calloc(N, sizeof(double));
     for (size_t m = 0; m < M; m++) {
         if (cell_t[m] < cell_g[m]) continue;
         size_t c = m / (T - 1);
@@ -632,7 +679,6 @@ int main(int argc, char **argv) {
     double se_simple = sqrt((ss_simple * invN) * invN);
 
     /* Event-study unique horizons e = t - g sorted ascending */
-    int64_t es_vals[256];
     size_t n_es = 0;
     for (size_t m = 0; m < M; m++) {
         int64_t e = cell_t[m] - cell_g[m];
@@ -647,10 +693,6 @@ int main(int argc, char **argv) {
             }
         }
     }
-
-    double *att_es = (double *)calloc(n_es, sizeof(double));
-    double *se_es = (double *)calloc(n_es, sizeof(double));
-    double *psi_es = (double *)calloc(n_es * N_pad, sizeof(double)); /* scaled Psi_tilde[j * N_pad + i] */
 
     for (size_t j = 0; j < n_es; j++) {
         int64_t e = es_vals[j];
@@ -687,11 +729,9 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < N; i++) row_j[i] *= scale;
     }
 
-    /* Multiplier Bootstrap for Simultaneous 95% Event-Study Uniform Confidence Band */
+    /* 1x4 Scalar-Tiled Multiplier Bootstrap */
     double cband_crit = 0.0;
     if (B_boot > 0 && n_es > 0) {
-        double *sup_t = (double *)malloc(B_boot * sizeof(double));
-        double *W = (double *)calloc(4 * N_pad, sizeof(double));
         uint64_t rng = seed;
         uint64_t b = 0;
         while (b < B_boot) {
@@ -712,13 +752,13 @@ int main(int argc, char **argv) {
                 }
             }
             double mx[4] = {0.0, 0.0, 0.0, 0.0};
+            const double *w0 = W + 0 * N_pad;
+            const double *w1 = W + 1 * N_pad;
+            const double *w2 = W + 2 * N_pad;
+            const double *w3 = W + 3 * N_pad;
             for (size_t j = 0; j < n_es; j++) {
                 const double *pj = psi_es + j * N_pad;
                 double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-                const double *w0 = W + 0 * N_pad;
-                const double *w1 = W + 1 * N_pad;
-                const double *w2 = W + 2 * N_pad;
-                const double *w3 = W + 3 * N_pad;
                 for (size_t i = 0; i < N_pad; i++) {
                     double v = pj[i];
                     s0 += v * w0[i];
@@ -736,14 +776,11 @@ int main(int argc, char **argv) {
             b += chunk;
         }
         qsort(sup_t, (size_t)B_boot, sizeof(double), cmp_double);
-        /* Type-7 empirical 0.95 quantile */
         double pos = 0.95 * (double)(B_boot - 1);
         size_t lo = (size_t)floor(pos);
         size_t hi = (lo + 1 < B_boot) ? (lo + 1) : lo;
         double frac = pos - (double)lo;
         cband_crit = sup_t[lo] + frac * (sup_t[hi] - sup_t[lo]);
-        free(sup_t);
-        free(W);
     }
 
     double elapsed_ms = now_ms() - t0_ms;
@@ -773,7 +810,8 @@ int main(int argc, char **argv) {
 
     free(att_gt); free(se_gt); free(inf_gt); free(cell_g); free(cell_t);
     free(dY); free(m0); free(w_ipt); free(G_ind); free(C_ind); free(cohort_p);
-    free(if_simple); free(att_es); free(se_es); free(psi_es);
+    free(if_simple); free(es_vals); free(att_es); free(se_es); free(psi_es);
+    free(W); free(sup_t);
     munmap(mem, (size_t)st.st_size);
     return 0;
 }

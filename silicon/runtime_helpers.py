@@ -48,7 +48,7 @@ def emit_write_literal(asm: Arm64Asm, label: str, text: bytes) -> None:
 def emit_mmap_anon(asm: Arm64Asm, size_reg: int, dst_reg: int) -> None:
     """Allocate anonymous RW virtual memory directly from XNU via SYS_mmap (no malloc!).
 
-    Clobbers x0-x5, x16. Result pointer placed in dst_reg.
+    Clobbers x0-x5, x16. Result pointer placed in dst_reg. Exits with code 3 on failure.
     """
     asm.movz(0, 0)  # addr = NULL
     if size_reg != 1:
@@ -59,6 +59,10 @@ def emit_mmap_anon(asm: Arm64Asm, size_reg: int, dst_reg: int) -> None:
     asm.movz(5, 0)  # offset = 0
     asm.movz(16, SYS_MMAP)
     asm.svc(0x80)
+    ok_lbl = f"_mmap_anon_ok_{asm.pc_offset}"
+    asm.b_cond("cc", ok_lbl)
+    emit_exit(asm, 3)
+    asm.label(ok_lbl)
     if dst_reg != 0:
         asm.mov(dst_reg, 0)
 
@@ -185,6 +189,7 @@ def emit_print_f64_subroutine(asm: Arm64Asm, fn_label: str = "_print_f64") -> No
     asm.movz(16, SYS_WRITE)
     asm.svc(0x80)
 
+    asm.label(f"{fn_label}_ret")
     asm.add_imm(SP, SP, 64)
     asm.ldp_post(FP, LR, SP, 16)
     asm.ret()
@@ -396,21 +401,63 @@ def emit_print_i64_subroutine(asm: Arm64Asm, fn_label: str = "_print_i64") -> No
 def emit_print_f64_17_subroutine(asm: Arm64Asm, fn_label: str = "_print_f64_17") -> None:
     """Print FP64 D0 with 17 fractional digits (`[-]INT.FFFFFFFFFFFFFFFFF`) using FMA split.
 
-    Accuracy: < 1e-16 relative error for |x| < 1e9. Zero libc/snprintf.
+    Accuracy: <= 6.9e-18 absolute error for |x| < 1e9. Guards NaN/Inf cleanly (prints
+    `nan`, `inf`, or `-inf` instead of garbled zeros). Zero libc/snprintf.
     Preserves x19-x28, d8-d15, FP, LR. Clobbers x0-x16, d0-d5.
     """
     c_1e8 = f"{fn_label}_1e8"
     c_1e9 = f"{fn_label}_1e9"
     c_half = f"{fn_label}_half"
     c_zero = f"{fn_label}_zero"
+    s_nan = f"{fn_label}_snan"
+    s_inf = f"{fn_label}_sinf"
+    s_ninf = f"{fn_label}_sninf"
     asm.add_f64_const(c_1e8, 100_000_000.0)
     asm.add_f64_const(c_1e9, 1_000_000_000.0)
     asm.add_f64_const(c_half, 0.5)
     asm.add_f64_const(c_zero, 0.0)
+    asm.add_rodata(s_nan, b"nan", align=4)
+    asm.add_rodata(s_inf, b"inf", align=4)
+    asm.add_rodata(s_ninf, b"-inf", align=4)
 
     asm.label(fn_label)
     asm.stp_pre(FP, LR, SP, -16)
     asm.sub_imm(SP, SP, 64)
+
+    # Guard NaN: unordered self-compare (vs = overflow/unordered)
+    asm.fcmp_d(0, 0)
+    not_nan = f"{fn_label}_not_nan"
+    asm.b_cond("vc", not_nan)
+    asm.movz(0, 1)
+    asm.adr(1, s_nan)
+    asm.movz(2, 3)
+    asm.movz(16, SYS_WRITE)
+    asm.svc(0x80)
+    asm.b(f"{fn_label}_ret")
+    asm.label(not_nan)
+
+    # Guard +/-Inf: IEEE-754 exponent bits [62:52] == 0x7FF
+    asm.fmov_x_d(9, 0)
+    asm.ubfx(10, 9, 52, 11)
+    asm.cmp_imm(10, 0x7FF)
+    not_inf = f"{fn_label}_not_inf"
+    asm.b_cond("ne", not_inf)
+    asm.lsr_imm(10, 9, 63)
+    asm.cbnz(10, f"{fn_label}_print_ninf")
+    asm.movz(0, 1)
+    asm.adr(1, s_inf)
+    asm.movz(2, 3)
+    asm.movz(16, SYS_WRITE)
+    asm.svc(0x80)
+    asm.b(f"{fn_label}_ret")
+    asm.label(f"{fn_label}_print_ninf")
+    asm.movz(0, 1)
+    asm.adr(1, s_ninf)
+    asm.movz(2, 4)
+    asm.movz(16, SYS_WRITE)
+    asm.svc(0x80)
+    asm.b(f"{fn_label}_ret")
+    asm.label(not_inf)
 
     asm.movz(9, 0)  # sign flag
     asm.fcmp_d_zero(0)
@@ -523,6 +570,7 @@ def emit_print_f64_17_subroutine(asm: Arm64Asm, fn_label: str = "_print_f64_17")
     asm.movz(16, SYS_WRITE)
     asm.svc(0x80)
 
+    asm.label(f"{fn_label}_ret")
     asm.add_imm(SP, SP, 64)
     asm.ldp_post(FP, LR, SP, 16)
     asm.ret()

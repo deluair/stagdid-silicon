@@ -14,14 +14,15 @@ echo "[2/6] Emitting build/silicon_stagdid..."
 mkdir -p build
 PYTHONPATH=. python3 silicon/kernel_stagdid.py
 
-echo "[3/6] Compiling matched clang -O3 baselines (1-core + multi-core)..."
+echo "[3/6] Compiling matched clang -O3 baselines (1x4 scalar-tiled, 4x4 NEON 1c, 4x4 NEON multi-core)..."
 clang -O3 -mcpu=native -lm baselines/c/stagdid.c -o build/c_stagdid
+clang -O3 -mcpu=native -lm baselines/c/stagdid_simd.c -o build/c_stagdid_simd
 clang -O3 -mcpu=native -lm -lpthread baselines/c/stagdid_mt.c -o build/c_stagdid_mt
 
 echo "[4/6] Running ruff check..."
 uvx ruff check silicon/ baselines/python/ benchmarks/ scripts/ tests/
 
-echo "[5/6] Running pytest (encoder, hygiene, Class A Stata parity, Class C bootstrap parity)..."
+echo "[5/6] Running pytest (encoder, hygiene, guards, Mammen moments, Class A/C parity)..."
 PYTHONPATH=. uv run --with numpy,pytest pytest -q
 
 echo "[6/6] Verifying data/manifest.json SHA-256 receipts..."

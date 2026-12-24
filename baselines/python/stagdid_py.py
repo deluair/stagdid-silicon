@@ -14,17 +14,27 @@ import time
 import numpy as np
 
 MAGIC = b"C2SDID01"
-MAMMEN_THRESH = 0xB955889E2A5C4834
+# Exact 64-bit threshold for Mammen probability p = (1 + 1/sqrt(5)) / 2:
+# round(p * 2^64) = 13348189408090370667 = 0xB93E4B8B7FDBB26B (err = 1.14e-20)
+MAMMEN_THRESH = 0xB93E4B8B7FDBB26B
 MAMMEN_LO = -0.61803398874989484820
 MAMMEN_HI = 1.61803398874989484820
+MAX_K_COVS = 15
 MASK64 = (1 << 64) - 1
 
 
 def load_c2sdid01(path: pathlib.Path) -> dict:
     raw = path.read_bytes()
+    if len(raw) < 64:
+        raise ValueError(f"Truncated C2SDID01 header: {len(raw)} bytes < 64")
     magic, N, T, K, n_cohorts, B_boot, seed, flags = struct.unpack_from("<8sQQQQQQQ", raw, 0)
     if magic != MAGIC:
         raise ValueError(f"Invalid magic {magic!r}")
+    if N < 1 or T < 2 or n_cohorts < 1 or K > MAX_K_COVS:
+        raise ValueError(f"Invalid dimensions: N={N}, T={T}, K={K}, n_cohorts={n_cohorts}")
+    expected = 64 + 8 * (T + n_cohorts + N + T * N + K * N)
+    if len(raw) < expected:
+        raise ValueError(f"Truncated C2SDID01 payload: {len(raw)} < {expected}")
     off = 64
     t_vals = np.frombuffer(raw, dtype="<i8", count=T, offset=off).copy()
     off += T * 8
@@ -84,18 +94,24 @@ def solve_bjs(d: dict, flags: int, t0: float) -> dict:
     unt = (g_unit[None, :] == 0) | (t_vals[:, None] < g_unit[None, :])
     cnt_i = unt.sum(axis=0)
     cnt_t = unt.sum(axis=1)
+    if np.any(cnt_i == 0) or np.all(unt):
+        raise ValueError("Unidentified BJS24 system: unit with zero untreated periods or zero treated cells")
     alpha = np.zeros(N)
     lam = np.zeros(T)
+    last_diff = 0.0
     for _ in range(500):
         old_a = alpha.copy()
         old_l = lam.copy()
-        alpha = np.where(cnt_i > 0, np.sum(unt * (Y - lam[:, None]), axis=0) / np.maximum(cnt_i, 1), 0.0)
+        alpha = np.sum(unt * (Y - lam[:, None]), axis=0) / cnt_i
         lam = np.where(cnt_t > 0, np.sum(unt * (Y - alpha[None, :]), axis=1) / np.maximum(cnt_t, 1), 0.0)
         sh = lam[0]
         lam -= sh
         alpha += sh
-        if max(np.max(np.abs(alpha - old_a)), np.max(np.abs(lam - old_l))) < 1e-14:
+        last_diff = float(max(np.max(np.abs(alpha - old_a)), np.max(np.abs(lam - old_l))))
+        if last_diff < 1e-14:
             break
+    if last_diff >= 1e-10:
+        raise ValueError(f"BJS24 MAP failed to converge (max_diff={last_diff:.3e})")
 
     tau = Y - (alpha[None, :] + lam[:, None])
     treated = ~unt
@@ -114,15 +130,19 @@ def solve_bjs(d: dict, flags: int, t0: float) -> dict:
         rhs_t = -w.sum(axis=1)
         a = np.zeros(N)
         b = np.zeros(T)
+        w_last_diff = 0.0
         for _ in range(500):
             oa, ob = a.copy(), b.copy()
-            a = np.where(cnt_i > 0, (rhs_i - np.sum(unt * b[:, None], axis=0)) / np.maximum(cnt_i, 1), 0.0)
+            a = (rhs_i - np.sum(unt * b[:, None], axis=0)) / cnt_i
             b = np.where(cnt_t > 0, (rhs_t - np.sum(unt * a[None, :], axis=1)) / np.maximum(cnt_t, 1), 0.0)
             sh = b[0]
             b -= sh
             a += sh
-            if max(np.max(np.abs(a - oa)), np.max(np.abs(b - ob))) < 1e-14:
+            w_last_diff = float(max(np.max(np.abs(a - oa)), np.max(np.abs(b - ob))))
+            if w_last_diff < 1e-14:
                 break
+        if w_last_diff >= 1e-10:
+            raise ValueError(f"BJS24 weight MAP failed to converge (max_diff={w_last_diff:.3e})")
         v = np.where(unt, a[None, :] + b[:, None], w)
         sc = np.sum(v * eps, axis=0)
         return float(np.sqrt(np.sum(sc**2)))
@@ -203,6 +223,8 @@ def solve_stagdid(d: dict, flags_override: int | None = None, B_override: int | 
                 else (g_unit == 0).astype(np.float64)
             )
             pC = C_ind.mean()
+            if pG <= 0.0 or pC <= 0.0:
+                raise ValueError(f"Empty cohort or control group at (g={g_int}, t={tv})")
             if est == 0 or K == 0:
                 muG = np.sum(G_ind * dY) / np.sum(G_ind)
                 muC = np.sum(C_ind * dY) / np.sum(C_ind)
@@ -224,6 +246,7 @@ def solve_stagdid(d: dict, flags_override: int | None = None, B_override: int | 
                 Xs = X_design[S]
                 Ds = G_ind[S]
                 gamma = np.zeros(X_design.shape[1])
+                last_maxs = 0.0
                 for _ in range(50):
                     eta = np.clip(Xs @ gamma, -30.0, 30.0)
                     ee = np.exp(eta)
@@ -231,8 +254,11 @@ def solve_stagdid(d: dict, flags_override: int | None = None, B_override: int | 
                     H = (Xs.T * ((1.0 - Ds) * ee)) @ Xs
                     step = np.linalg.solve(H, grad)
                     gamma += step
-                    if np.max(np.abs(step)) < 1e-13:
+                    last_maxs = float(np.max(np.abs(step)))
+                    if last_maxs < 1e-13:
                         break
+                if last_maxs >= 1e-10:
+                    raise ValueError(f"DRIMP IPT failed to converge (max_step={last_maxs:.3e})")
                 w_ipt = np.exp(np.clip(X_design @ gamma, -30.0, 30.0))
                 wC_raw = C_ind * w_ipt
                 wC = wC_raw / np.mean(wC_raw)

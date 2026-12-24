@@ -1,5 +1,5 @@
 {
-  "schema": "stagdid-silicon-manifest-v1",
+  "schema": "stagdid-silicon-manifest-v2",
   "binary_format": "C2SDID01",
   "files": [
     {
@@ -21,7 +21,7 @@
     {
       "file": "data/baci_wto_60k.bin",
       "size_bytes": 528288,
-      "sha256": "c1af8267664469ae833d447b495f75aaf9d6c9f34c9392272758fc892640b813",
+      "sha256": "5bcc666aad7a29f7384fb0fca8bcd6ffa30808c5c3a768adc84131837d9223ab",
       "N_units": 3000,
       "T_periods": 20,
       "N_rows": 60000,
@@ -31,8 +31,23 @@
       "B_boot": 9999,
       "seed": 42,
       "default_flags": 2,
-      "source": "Real CEPII BACI HS92 bilateral trade panel (2004-2023, 3,000 balanced country pairs x 20 years = 60,000 rows) paired with official WTO member accession years (2005, 2007, 2008, 2012, 2013, 2014, 2015, 2016); y = log(v_prev + v_new), x0 = log(1 + n_continuing_2004).",
-      "role": "Large-scale multi-cohort panel throughput & B=9,999 multiplier bootstrap benchmark"
+      "upstream_provenance": {
+        "release": "CEPII BACI_HS96_V202601",
+        "url": "https://www.cepii.fr/CEPII/en/bdd_modele/bdd_modele_item.asp?id=37",
+        "license": "Etalab 2.0 (Open Licence 2.0)",
+        "source_zip_sha256_prefix": "0e9ba49e",
+        "countries_parquet_sha256": "653329ef3355538e42a33c4c06d7bdadda55fc0861cf33db50d7897271e2b410",
+        "bilateral_year_2003_2023_sha256": "b788910b20e7b9c67f86dd8b57f12c163adc58730dca233b8997de84600756fe"
+      },
+      "distinct_histories": {
+        "all_units": 3000,
+        "treated_units": 1500,
+        "control_units": 1500,
+        "control_unique_exporters": 158,
+        "control_unique_importers": 157
+      },
+      "source": "Genuine CEPII BACI HS96 V202601 bilateral pair-year trade flows (total_value summed over HS6 products per directed exporter-importer pair, 2004-2023, 3,000 balanced pairs x 20 years = 60,000 rows, 3,000/3,000 distinct trajectories) paired with official WTO mutual-membership entry years (1,500 treated across 8 cohorts 2005-2016 + 1,500 strictly never-mutually-WTO sovereign controls selected in deterministic SHA-256 hash order; already-mutually-WTO pre-2004 pairs excluded); y = log(total_value), x0 = log(total_value_2003).",
+      "role": "Large-scale multi-cohort empirical check & B=9,999 multiplier bootstrap compute benchmark (pair-clustered SEs do not adjust for dyadic exporter/importer network dependence)"
     },
     {
       "file": "data/mpdta_raw.csv",
@@ -45,7 +60,7 @@
       "file": "data/mpdta_stata_oracle.json",
       "size_bytes": 10102,
       "sha256": "c04d0161b74c2fa7853a975c8277e12567885b495339376c5acb845483736fcd",
-      "source": "StataNow SE csdid v1.81 & did_imputation (Nov 22, 2023) live 17-digit outputs on mpdta.dta",
+      "source": "StataNow SE csdid v1.81 & did_imputation (Nov 22, 2023) live 17-digit outputs on mpdta.dta (reproducible via benchmarks/verify_stata.do)",
       "role": "Exact 17-digit parity verification oracle"
     }
   ]

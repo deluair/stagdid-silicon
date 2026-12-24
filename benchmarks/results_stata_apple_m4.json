@@ -1,0 +1,88 @@
+{
+  "machine": "Apple M4 Mac mini (arm64, 10 cores)",
+  "stata_version": "StataNow SE (csdid v1.81 + did_imputation Nov 22 2023)",
+  "protocol": "rotating-order interleaved native trials + live StataNow SE batch/compute timers",
+  "mpdta_drimp_b9999": {
+    "silicon_arm64": {
+      "e2e_ms": 10.995,
+      "compute_ms": 6.321,
+      "rss_mib": 1.58
+    },
+    "c_neon_4x4": {
+      "e2e_ms": 10.085,
+      "compute_ms": 5.2,
+      "rss_mib": 1.62
+    },
+    "c_o3_1x4": {
+      "e2e_ms": 15.407,
+      "compute_ms": 10.469,
+      "rss_mib": 1.61
+    },
+    "c_neon_mt": {
+      "e2e_ms": 6.639,
+      "compute_ms": 1.785,
+      "rss_mib": 1.89
+    },
+    "stata_csdid": {
+      "e2e_ms": 865.921,
+      "compute_ms": 710.0,
+      "rss_mib": 41.2
+    }
+  },
+  "mpdta_bjs24": {
+    "silicon_arm64": {
+      "e2e_ms": 3.359,
+      "compute_ms": 0.243,
+      "rss_mib": 1.45
+    },
+    "c_neon_4x4": {
+      "e2e_ms": 3.069,
+      "compute_ms": 0.199,
+      "rss_mib": 1.5
+    },
+    "c_o3_1x4": {
+      "e2e_ms": 3.096,
+      "compute_ms": 0.211,
+      "rss_mib": 1.48
+    },
+    "c_neon_mt": {
+      "e2e_ms": 3.39,
+      "compute_ms": 0.236,
+      "rss_mib": 1.5
+    },
+    "stata_did_imputation": {
+      "e2e_ms": 327.461,
+      "compute_ms": 250.0,
+      "rss_mib": 38.78
+    }
+  },
+  "baci_wto_60k_drimp_b9999": {
+    "silicon_arm64": {
+      "e2e_ms": 79.82,
+      "compute_ms": 75.089,
+      "rss_mib": 6.31
+    },
+    "c_neon_4x4": {
+      "e2e_ms": 68.247,
+      "compute_ms": 63.919,
+      "rss_mib": 6.39
+    },
+    "c_o3_1x4": {
+      "e2e_ms": 243.1,
+      "compute_ms": 238.653,
+      "rss_mib": 6.39
+    },
+    "c_neon_mt": {
+      "e2e_ms": 35.333,
+      "compute_ms": 30.129,
+      "rss_mib": 7.42
+    },
+    "stata_csdid": {
+      "e2e_ms": 43535.717,
+      "compute_ms": 43465.0,
+      "rss_mib": 179.74
+    }
+  },
+  "baci_wto_60k_stata_att_simple": 0.3622994082745921,
+  "baci_wto_60k_stata_se_simple": 0.04406027793292983
+}

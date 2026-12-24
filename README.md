@@ -5,20 +5,20 @@
 **Callaway–Sant'Anna (2021) & Borusyak–Jaravel–Spiess (2024) Staggered DiD + NEON Multiplier Bootstrap in Pure Raw ARM64 Machine Code — Zero Compiler, Zero `libc`, Zero `libm`, `32.37 KiB`**
 
 [![ISA](https://img.shields.io/badge/ISA-Apple%20Silicon%20ARM64%20%2B%20NEON-0F766E?style=flat-square)](#5-inside-the-33148-byte-binary-44-neon-gemm--raw-exp)
-[![Binary Size](https://img.shields.io/badge/Executable-32.37%20KiB%20(2%2C964%20instrs)-B45309?style=flat-square)](#5-inside-the-33148-byte-binary-44-neon-gemm--raw-exp)
-[![Parity](https://img.shields.io/badge/StataNow%20csdid%201.81-Class%20A%20%3C1e--12-1E293B?style=flat-square)](#3-exact-17-digit-verification-against-live-statanow-se)
-[![Speedup](https://img.shields.io/badge/vs.%20StataNow%20csdid-383%C3%97%20Compute%20%7C%202.60%C3%97%20vs.%20C%20--O3%20(1c)-9A3412?style=flat-square)](#1-headline-benchmarks-exact-same-apple-m4--apple-m5)
+[![Binary Size](https://img.shields.io/badge/Executable-32.37%20KiB%20(3%2C104%20instrs)-B45309?style=flat-square)](#5-inside-the-33148-byte-binary-44-neon-gemm--raw-exp)
+[![Parity](https://img.shields.io/badge/StataNow%20csdid%201.81-Class%20A%20%3C1.5e--12-1E293B?style=flat-square)](#3-exact-17-digit-verification-against-live-statanow-se)
+[![Speedup](https://img.shields.io/badge/vs.%20StataNow%20csdid-579%C3%97%20Compute%20%7C%203.18%C3%97%20vs.%20C%201%C3%974-9A3412?style=flat-square)](#1-headline-benchmarks-exact-same-apple-m4--apple-m5)
 [![License: MIT](https://img.shields.io/badge/License-MIT-475569?style=flat-square)](LICENSE)
 
 ![stagdid-silicon](assets/header.jpg)
 
 </div>
 
-**`stagdid-silicon`** compiles modern staggered Difference-in-Differences directly from mathematical specification to **one `33,148-byte` (`32.37 KiB`) standalone Apple Silicon Mach-O executable** (`2,964` raw 32-bit ARM64 + 128-bit NEON FP64 instruction words, inline SHA-256 `LC_CODE_SIGNATURE`, zero compiler, zero `libc`, zero `libm`, empty `nm -u`, direct XNU `svc #0x80` traps).
+**`stagdid-silicon`** compiles modern staggered Difference-in-Differences directly from mathematical specification to **one `33,148-byte` (`32.37 KiB`) standalone Apple Silicon Mach-O executable** (`3,104` raw 32-bit ARM64 + 128-bit NEON FP64 instruction words, inline SHA-256 `LC_CODE_SIGNATURE`, zero compiler, zero `libc`, zero `libm`, empty `nm -u`, direct XNU `svc #0x80` traps).
 
 It implements two distinct staggered-adoption estimators side-by-side:
 
-1. **Callaway & Sant'Anna (2021)** group-time $\text{ATT}(g, t)$ across all three outcome/treatment specifications — **unconditional** (`mode 0`), **regression adjustment** (`reg`, `mode 1`), and **Sant'Anna & Zhao (2020) improved doubly-robust** (`drimp`: inverse probability tilting via pure raw ARM64 Newton-Raphson + `exp()` at `2.2e-16` accuracy, followed by WLS, `mode 2`) — with both **never-treated** and **not-yet-treated** controls (`+4`), exact unit-level influence functions $\Psi_{i,(g,t)}$, overall `simple` aggregation, dynamic event-study aggregation $\hat{\theta}_{\text{ES}}(e)$ with cohort-weight estimation uncertainty, and a **4×4 register-blocked 128-bit NEON FP64 multiplier bootstrap (`B = 9,999`, Rademacher or Mammen)** for simultaneous 95% uniform confidence bands ($\hat{c}_{0.95}$).
+1. **Callaway & Sant'Anna (2021)** group-time $\text{ATT}(g, t)$ across all three outcome/treatment specifications — **unconditional** (`mode 0`), **regression adjustment** (`reg`, `mode 1`), and **Sant'Anna & Zhao (2020) improved doubly-robust** (`drimp`: inverse probability tilting via pure raw ARM64 Newton-Raphson + `exp()` at `2.2e-16` accuracy, followed by WLS, `mode 2`) — with both **never-treated** and **not-yet-treated** controls (`+4`), exact unit-level influence functions $\Psi_{i,(g,t)}$, overall `simple` aggregation, dynamic event-study aggregation $\hat{\theta}_{\text{ES}}(e)$ with cohort-weight estimation uncertainty, and a **4×4 register-blocked 128-bit NEON FP64 multiplier bootstrap (`B = 9,999`, Rademacher or exact Mammen $p = (1 + 1/\sqrt{5})/2$)** for simultaneous 95% uniform confidence bands ($\hat{c}_{0.95}$).
 2. **Borusyak, Jaravel & Spiess (2024)** imputation DiD (`mode 3`): fits TWFE on untreated observations $\Omega_0$ via alternating projections (`tol = 1e-14`), imputes $\hat{Y}_{it}(0)$, averages treated residuals $\hat{\tau}_{it}$ overall and by horizon $e \ge 0$, and computes exact BJS Theorem 3 conservative unit-clustered standard errors.
 
 > **Econometric Distinction (Not Interchangeable):** Callaway–Sant'Anna (2021) and Borusyak–Jaravel–Spiess (2024) rely on **different identifying assumptions**. CS21 (default varying-base / short-differences) identifies $\text{ATT}(g,t)$ under conditional parallel trends relative to $g - 1$ using never-treated or not-yet-treated controls. BJS24 imposes parallel trends across **all** pre-treatment periods jointly to gain efficiency under homoskedastic errors, making it more sensitive to pre-treatment trend violations. Both are provided so researchers can compare them transparently on the same data—not treat them as drop-in substitutes.
@@ -37,44 +37,48 @@ PYTHONPATH=. python3 silicon/kernel_stagdid.py
 
 ![Event Study and Latency Benchmark](assets/benchmark_stagdid.png)
 
-### Panel A: Head-to-Head on the Exact Same Apple M4 Mac Mini (`benchmarks/results_stata_mm4.json`)
+All native benchmarks use **rotating-order interleaved trials** (1 warmup + median of 7 timed rounds) with **strictly aligned compute timer boundaries** (starting after input `mmap` and workspace allocation, stopping before output formatting and `free`/`munmap`). We report **both** a `1×4` scalar-tiled C baseline (`baselines/c/stagdid.c`) and a **matched `4×4` NEON-blocked C baseline** (`baselines/c/stagdid_simd.c`, using identical `<arm_neon.h>` `vfmaq_f64` 16-accumulator register tiling) so algorithmic blocking is cleanly separated from hand-emitted ARM64 machine code.
 
-Measured against live **StataNow SE** running **`csdid v1.81`** (`drimp`, `wboot reps(9999) rseed(42)`, `estat simple`, `estat event`) and **`did_imputation` (Nov 22, 2023)** over native double-precision `.dta` files. **Compute-only** and **full end-to-end (batch)** latencies are reported separately.
+### Panel A: Head-to-Head on the Exact Same Apple M4 Mac Mini (`benchmarks/results_stata_apple_m4.json`)
 
-| Workload (Exact Same Apple M4) | Raw ARM64 `silicon_stagdid` (`32.37 KiB`, 1 core) | Matched `clang -O3` (`49.6 KiB`, 1 core) | Multi-Core `clang -O3` (`pthread`, 10 cores) | Live StataNow SE Compute-Only (`.dta` in RAM) | Live StataNow SE Full Batch (Load + Run) | Speedup vs. Stata (Compute / Batch) |
+Measured against live **StataNow SE** running **`csdid v1.81`** (`drimp`, `wboot reps(9999) rseed(42)`, `estat simple`, `estat event`) and **`did_imputation` (Nov 22, 2023)** over native double-precision `.dta` files (reproducible via `benchmarks/verify_stata.do` and `benchmarks/run_stata_bench.py`).
+
+| Workload (Exact Same Apple M4 Mac mini, 10 cores) | Raw ARM64 `4×4`<br>(`32.37 KiB`, 1c) | Matched C NEON `4×4`<br>(`49.7 KiB`, 1c) | C `-O3` `1×4` Scalar<br>(`49.7 KiB`, 1c) | C NEON `4×4` Multi-Core<br>(`pthread`, 10c) | Live StataNow SE<br>Compute / Full Batch | ARM64 1c vs. Stata<br>(Compute / Batch) |
 |---|---:|---:|---:|---:|---:|---:|
-| **1. Real BACI × WTO 60k**<br>`3,000` pairs × `20` yrs · `8` cohorts · `152` cells · `30` horizons · `B = 9,999` | **97.13 ms** comp<br>**102.38 ms** e2e<br>*(6.31 MiB RAM)* | 252.15 ms comp<br>256.14 ms e2e<br>*(6.39 MiB RAM)* | **72.23 ms** comp<br>**76.72 ms** e2e<br>*(7.41 MiB RAM)* | 37,242.5 ms | 37,339.4 ms<br>*(199.68 MiB RAM)* | **383.4×** comp<br>**364.7×** e2e<br>*(31.6× less RAM)* |
-| **2. Canonical `mpdta` DRIMP**<br>`500` counties × `5` yrs · `3` cohorts · `12` cells · `7` horizons · `B = 9,999` | **6.74 ms** comp<br>**10.73 ms** e2e<br>*(1.58 MiB RAM)* | 11.64 ms comp<br>23.36 ms e2e<br>*(1.61 MiB RAM)* | **2.92 ms** comp<br>**7.11 ms** e2e<br>*(1.89 MiB RAM)* | 741.0 ms | 812.5 ms<br>*(41.28 MiB RAM)* | **110.0×** comp<br>**75.8×** e2e<br>*(26.1× less RAM)* |
-| **3. Canonical `mpdta` BJS24**<br>Overall + horizons `0..3` (`did_imputation`) | **0.253 ms** comp<br>**3.22 ms** e2e<br>*(1.45 MiB RAM)* | **0.207 ms** comp<br>**3.03 ms** e2e<br>*(1.50 MiB RAM)* | — | 310.0 ms | 385.9 ms<br>*(39.00 MiB RAM)* | **1,225×** comp<br>**119.8×** e2e<br>*(26.9× less RAM)* |
+| **1. Genuine BACI × WTO 60k**<br>`3,000` distinct pairs × `20` yrs · `8` cohorts · `152` cells · `30` horizons · `B = 9,999` | **75.09 ms** comp<br>**79.82 ms** e2e<br>*(6.31 MiB RAM)* | **63.92 ms** comp<br>**68.25 ms** e2e<br>*(1.17× faster · 6.39 MiB)* | 238.65 ms comp<br>243.10 ms e2e<br>*(3.18× slower · 6.39 MiB)* | **30.13 ms** comp<br>**35.33 ms** e2e<br>*(2.49× faster · 7.42 MiB)* | 43,465.0 ms comp<br>43,535.7 ms batch<br>*(179.74 MiB RAM)* | **578.8×** comp<br>**545.4×** e2e<br>*(28.5× less RAM)* |
+| **2. Canonical `mpdta` DRIMP**<br>`500` counties × `5` yrs · `3` cohorts · `12` cells · `7` horizons · `B = 9,999` | **6.32 ms** comp<br>**11.00 ms** e2e<br>*(1.58 MiB RAM)* | **5.20 ms** comp<br>**10.09 ms** e2e<br>*(1.22× faster · 1.62 MiB)* | 10.47 ms comp<br>15.41 ms e2e<br>*(1.66× slower · 1.61 MiB)* | **1.79 ms** comp<br>**6.64 ms** e2e<br>*(3.54× faster · 1.89 MiB)* | 710.0 ms comp<br>865.9 ms batch<br>*(41.20 MiB RAM)* | **112.3×** comp<br>**78.8×** e2e<br>*(26.1× less RAM)* |
+| **3. Canonical `mpdta` BJS24**<br>Overall + horizons `0..3` (`did_imputation`) | **0.243 ms** comp<br>**3.36 ms** e2e<br>*(1.45 MiB RAM)* | **0.199 ms** comp<br>**3.07 ms** e2e<br>*(1.22× faster · 1.50 MiB)* | **0.211 ms** comp<br>**3.10 ms** e2e<br>*(1.15× faster · 1.48 MiB)* | **0.236 ms** comp<br>**3.39 ms** e2e<br>*(1.03× faster · 1.50 MiB)* | 250.0 ms comp<br>327.5 ms batch<br>*(38.78 MiB RAM)* | **1,029×** comp<br>**97.5×** e2e<br>*(26.7× less RAM)* |
 
-### Panel B: 4-Way Comparison on Apple M5 (`benchmarks/results_apple_m5.json`)
+### Panel B: 5-Way Interleaved Comparison on Apple M5 (`benchmarks/results_apple_m5.json`)
 
-| Workload (Apple M5, 10 cores) | Raw ARM64 (`32.37 KiB`, 1 core) | `clang -O3` (`49.6 KiB`, 1 core) | `clang -O3` Multi-Core (10 threads) | Python NumPy / Accelerate BLAS |
-|---|---:|---:|---:|---:|
-| **BACI × WTO 60k (`DRIMP`, `B = 9,999`)** | **116.93 ms** comp / **122.78 ms** e2e<br>*(6.36 MiB RAM)* | 284.24 ms comp / 289.04 ms e2e<br>*(2.43× slower · 6.44 MiB)* | **62.40 ms** comp / **66.49 ms** e2e<br>*(1.87× faster · 7.45 MiB)* | 120.67 ms comp / 175.46 ms e2e<br>*(54.3× more RAM: 345.3 MiB)* |
-| **Canonical `mpdta` (`DRIMP`, `B = 9,999`)** | **6.95 ms** comp / **10.77 ms** e2e<br>*(1.62 MiB RAM)* | 12.31 ms comp / 16.34 ms e2e<br>*(1.77× slower · 1.67 MiB)* | **3.28 ms** comp / **7.17 ms** e2e<br>*(2.12× faster · 1.97 MiB)* | 13.02 ms comp / 68.15 ms e2e<br>*(50.7× more RAM: 82.1 MiB)* |
-| **Canonical `mpdta` (`BJS24`)** | **0.318 ms** comp / **4.34 ms** e2e<br>*(1.50 MiB RAM)* | **0.259 ms** comp / **4.25 ms** e2e<br>*(1.23× faster · 1.53 MiB)* | — | 1.54 ms comp / 54.16 ms e2e<br>*(19.9× more RAM: 29.9 MiB)* |
+| Workload (Apple M5, 10 cores) | Raw ARM64 `4×4`<br>(`32.37 KiB`, 1c) | Matched C NEON `4×4`<br>(`49.7 KiB`, 1c) | C `-O3` `1×4` Scalar<br>(`49.7 KiB`, 1c) | C NEON `4×4` Multi-Core<br>(`pthread`, 10c) | Python NumPy / Accelerate BLAS |
+|---|---:|---:|---:|---:|---:|
+| **Genuine BACI × WTO 60k (`DRIMP`, `B = 9,999`)** | **72.84 ms** comp / **77.81 ms** e2e<br>*(6.38 MiB RAM)* | **62.79 ms** comp / **67.18 ms** e2e<br>*(1.16× faster · 6.44 MiB)* | 241.40 ms comp / 245.83 ms e2e<br>*(3.31× slower · 6.44 MiB)* | **25.00 ms** comp / **29.21 ms** e2e<br>*(2.91× faster · 7.45 MiB)* | 79.71 ms comp / 132.33 ms e2e<br>*(1.09× comp / 1.70× e2e · 54.1× RAM: 345.3 MiB)* |
+| **Canonical `mpdta` (`DRIMP`, `B = 9,999`)** | **6.48 ms** comp / **11.05 ms** e2e<br>*(1.64 MiB RAM)* | **5.23 ms** comp / **9.71 ms** e2e<br>*(1.24× faster · 1.67 MiB)* | 10.59 ms comp / 15.17 ms e2e<br>*(1.63× slower · 1.67 MiB)* | **1.67 ms** comp / **5.64 ms** e2e<br>*(3.87× faster · 1.95 MiB)* | 10.30 ms comp / 58.00 ms e2e<br>*(50.2× more RAM: 82.4 MiB)* |
+| **Canonical `mpdta` (`BJS24`)** | **0.248 ms** comp / **4.11 ms** e2e<br>*(1.52 MiB RAM)* | **0.200 ms** comp / **4.53 ms** e2e<br>*(1.24× faster · 1.55 MiB)* | **0.201 ms** comp / **3.82 ms** e2e<br>*(1.23× faster · 1.55 MiB)* | **0.203 ms** comp / **3.88 ms** e2e<br>*(1.22× faster · 1.56 MiB)* | 1.20 ms comp / 48.23 ms e2e<br>*(19.8× more RAM: 30.1 MiB)* |
 
-**Why single-core Raw ARM64 beats `clang -O3 -mcpu=native` by `2.43×–2.60×`:** the `B = 9,999` multiplier bootstrap reduces to a dense matrix-vector/matrix product $T_{\text{boot}} = W \cdot \widetilde{\Psi}^\top$. Our raw ARM64 kernel tiles 4 event-study horizons × 4 bootstrap replications directly into **16 dedicated 128-bit NEON FP64 accumulators (`v16..v31`)**, executing 16 `fmla.2d` instructions (32 FP64 FLOPs) per 8 vector loads (`v0..v7`), whereas `clang -O3`'s scalar/auto-vectorized `1×4` loop streams `W` four times more frequently.
+**What this benchmark honestly shows:** the `B = 9,999` multiplier bootstrap reduces to a dense matrix product $T_{\text{boot}} = W \cdot \widetilde{\Psi}^\top$. Tiling 4 event-study horizons × 4 bootstrap replications into **16 dedicated 128-bit NEON FP64 accumulators (`v16..v31`)** executes 16 `fmla.2d` instructions (**32 FP64 FMAs = 64 FLOPs**) per 8 vector loads (`v0..v7`), giving a **3.18×–3.31×** speedup over `1×4` scalar-tiled C (`stagdid.c`) and a **579×** compute speedup over StataNow SE `csdid`. When `clang -O3 -mcpu=native` is given the **exact same 4×4 NEON register blocking** (`stagdid_simd.c`), `clang` beats our hand-emitted ARM64 binary by **`1.16×–1.17×`** on 60k compute (`62.8 ms` vs. `72.8 ms` on M5; `63.9 ms` vs. `75.1 ms` on M4) via instruction scheduling and loop pipelining. The raw ARM64 binary's value proposition is **zero-compiler, zero-libc, `32.37 KiB` self-contained execution** within ~15% of optimal single-core LLVM NEON C while using **54× less RAM than Python/NumPy** and **28.5× less RAM than Stata**.
 
 ---
 
 ## 2. Parity Standard & Verification Classes
 
-| Estimator Component | Parity Class | Verification Target | Observed Max Error |
+| Estimator Component | Parity Class | Verification Target | Observed Max Abs Error |
 |---|---|---|---|
-| CS21 `uncond` & `reg` ($\text{ATT}(g,t)$, `simple`, `event`, analytic SEs) | **Class A** (closed form) | Live StataNow SE `csdid v1.81` (`mpdta`) | **`< 1.5e-16`** |
-| CS21 `drimp` ($\text{ATT}(g,t)$, `simple`, `event`, analytic SEs) | **Class A / B** (convex IPT + WLS) | Live StataNow SE `csdid v1.81` (`mpdta` & `baci_wto_60k`) | **`5.1e-17` (ATT)** · **`1.5e-12` (SE)** |
-| Multiplier Bootstrap (`CBAND_CRIT_ES`, `B = 9,999`, Rademacher & Mammen) | **Class C** (shared SplitMix64 draws) | Matched `clang -O3` (1c & MT) + Python NumPy | **`3.6e-15` (`mpdta`)** · **`2.0e-14` (`60k`)** |
-| BJS24 Imputation DiD (`overall` & `tau0..tau3` + Theorem 3 SE) | **Class A** (exact FP64) | Exact FP64 `clang -O3` & Python `lstsq` | **`6.9e-18`** |
+| CS21 `uncond` & `reg` ($\text{ATT}(g,t)$, `simple`, `event`, analytic SEs) | **Class A** (closed form) | Live StataNow SE `csdid v1.81` (`mpdta`) | **`1.31e-16` (ATT)** · **`6.25e-17` (SE)** |
+| CS21 `drimp` (`mpdta`: all 12 cells + 7 ES + `simple`) | **Class A / B** (convex IPT + WLS) | Live StataNow SE `csdid v1.81` (`mpdta`) | **`1.23e-16` (cell ATT)** · **`1.46e-12` (SE)** |
+| CS21 `drimp` (`baci_wto_60k`: `ATT_SIMPLE` & `SE_SIMPLE`) | **Class A / B** (convex IPT + WLS) | Live StataNow SE `csdid v1.81` (`baci_wto_60k`, 17-digit) | **`2.9e-16` (ATT)** · **`8.5e-10` (SE)** |
+| CS21 `drimp` (`baci_wto_60k`: all 152 cells + 30 ES + `CBAND_CRIT_ES`) | **Class C** (shared SplitMix64 draws) | Matched C (`1×4`, `4×4 NEON`, `MT`) | **`< 1e-12` (cells/ES)** · **`< 1e-11` (cband)** |
+| Multiplier Bootstrap (`CBAND_CRIT_ES`, `B = 9,999`, Rademacher & Mammen) | **Class C** (shared SplitMix64 draws) | Matched C (`1×4`, `4×4 NEON`, `MT`) + Python NumPy | **`< 1e-11` (`mpdta` & `60k`)** |
+| BJS24 Imputation DiD (`overall` & `tau0..tau3` + Theorem 3 SE) | **Class A** (exact FP64) | Exact FP64 C (`1×4`, `4×4`, `MT`) & Python alternating projections | **`6.9e-18`** |
 
 ---
 
 ## 3. Exact 17-Digit Verification Against Live StataNow SE
 
-All outputs from `build/silicon_stagdid` are formatted to **17 fractional digits** using an exact single-rounding FMA split (`_print_f64_17`, max relative error `6.9e-18`) so parity can be audited well past `1e-10`.
+All outputs from `build/silicon_stagdid` are formatted to **17 fractional digits** using an exact single-rounding FMA split (`_print_f64_17`, max **absolute** error `6.9e-18` for $|x| < 10^9$, with explicit `nan`/`inf`/`-inf` guards) so parity can be audited well past `1e-10`.
 
-### Panel A: Canonical `mpdta` (500 US Counties × 5 Years, `data/mpdta_stata_oracle.json`)
+### Panel A: Canonical `mpdta` (`data/mpdta_stata_oracle.json`) & Genuine `baci_wto_60k` (`benchmarks/results_stata_apple_m4.json`)
 
 | Mode (`csdid v1.81`) | Parameter | Live StataNow SE `csdid v1.81` | Raw ARM64 `silicon_stagdid` | Abs Error |
 |---|---|---:|---:|---:|
@@ -85,11 +89,11 @@ All outputs from `build/silicon_stagdid` are formatted to **17 fractional digits
 | `drimp` (`lpop`, never-treated) | `ATT_SIMPLE` / `SE` | `-0.041757728736328201` / `0.011500833109845961` | `-0.04175772873632815` / `0.01150083310972639` | `4.9e-17` / `1.2e-13` |
 | `drimp` (`lpop`, never-treated) | `ATT_ES(e = 0)` / `SE` | `-0.021063953704520938` / `0.011493312326144858` | `-0.02106395370452090` / `0.01149331232606794` | `3.8e-17` / `7.7e-14` |
 | `drimp` (`lpop`, never-treated) | `ATT_ES(e = +2)` / `SE` | `-0.14045363519843396` / `0.035372972005724007` | `-0.14045363519843390` / `0.03537297200426191` | `5.6e-17` / `1.5e-12` |
-| `baci_wto_60k` (`drimp`, 60k rows) | `ATT_SIMPLE` / `SE` | `0.135637` / `0.0227754` *(6-digit table)* | `0.13563699769181944` / `0.02277543517181288` | exact to printed digits |
+| `baci_wto_60k` (`drimp`, 60k rows) | `ATT_SIMPLE` / `SE` | `0.3622994082745921` / `0.04406027793292983` | `0.36229940827459239` / `0.04406027708350283` | `2.9e-16` / `8.5e-10` |
 
 ### Panel B: BJS24 Precision Finding (`did_imputation.ado` Default `float` vs. Exact FP64)
 
-On `mpdta`, `build/silicon_stagdid data/mpdta_csdid.bin 3` matches exact FP64 `clang -O3` and Python `np.linalg.lstsq` to **`6.9e-18`** (`ATT_OVERALL = -0.04770991827845375`, `SE = 0.01322248865001634`). Against Stata's official `did_imputation.ado` (Nov 22, 2023), running under Stata's default `set type float` introduces a `~1.3e-7` gap (`-0.047710051`) because lines 354 and 393 of `did_imputation.ado` execute `gen \`Y0' = 0` and `gen \`effect' = \`Y' - \`Y0'` without `double`. Enabling `set type double` in Stata immediately drops the gap to `6.6e-9` (the residual `reghdfe` tolerance `1e-8`) and brings the BJS SE within `1.3e-13`.
+On `mpdta`, `build/silicon_stagdid data/mpdta_csdid.bin 3` matches exact FP64 C (`c_stagdid`, `c_stagdid_simd`, `c_stagdid_mt`) and Python alternating projections (`baselines/python/stagdid_py.py`) to **`6.9e-18`** (`ATT_OVERALL = -0.04770991827845376`, `SE = 0.01322248865001633`). Against Stata's official `did_imputation.ado` (Nov 22, 2023), running under Stata's default `set type float` introduces a `~1.3e-7` gap (`-0.047710051`) because lines 354 and 393 of `did_imputation.ado` execute `gen \`Y0' = 0` and `gen \`effect' = \`Y' - \`Y0'` without `double`. Enabling `set type double` in Stata immediately drops the gap to `6.6e-9` (the residual `reghdfe` tolerance `1e-8`) and brings the BJS SE within `1.3e-13`.
 
 ---
 
@@ -98,31 +102,36 @@ On `mpdta`, `build/silicon_stagdid data/mpdta_csdid.bin 3` matches exact FP64 `c
 Zero synthetic or mock data. Every binary is generated deterministically by `scripts/build_data.py` and verified by SHA-256 in `scripts/verify.sh`:
 
 1. **`data/mpdta_csdid.bin`** (`28,128 B`) — Canonical Callaway & Sant'Anna (2021) county teen employment & minimum wage panel (`500` US counties × `5` years, 2003–2007, `2,500` rows, `3` cohorts `{2004, 2006, 2007}`, baseline covariate `lpop`), sourced from the official `drdid`/`csdid` `mpdta.dta` distribution.
-2. **`data/baci_wto_60k.bin`** (`528,288 B`) — Real CEPII BACI HS92 bilateral trade panel (`3,000` balanced country pairs × `20` years, 2004–2023 = `60,000` rows) paired with official WTO member accession years (`8` cohorts: 2005 SAU, 2007 VNM/TON, 2008 UKR/CPV, 2012 RUS/MNE/WSM/VUT, 2013 LAO/TJK, 2014 YEM, 2015 KAZ/SYC, 2016 AFG/LBR; `152` `ATT(g,t)` cells; `30` event-study horizons `e = -12..+17`). Outcome: $\log(\text{bilateral exports})$; baseline covariate: $\log(1 + \text{2004 continuing HS6 products})$. Estimated overall post-accession effect: $\widehat{\text{ATT}}_{\text{simple}} = +0.1356$ ($\widehat{\text{SE}} = 0.0228$, $z = 5.95$, uniform 95% band critical value $\hat{c}_{0.95} = 2.999$).
+2. **`data/baci_wto_60k.bin`** (`528,288 B`) — Genuine **CEPII BACI HS96 V202601** bilateral pair-year trade panel (`total_value` in thousands of USD summed over HS6 products per directed `(exporter, importer, year)` pair; Etalab 2.0 open license, source zip SHA-256 prefix `0e9ba49e`, `https://www.cepii.fr/CEPII/en/bdd_modele/bdd_modele_item.asp?id=37`). Contains `3,000` balanced directed country pairs × `20` years (`2004–2023` = `60,000` rows; **`3,000 / 3,000` verified distinct 20-year bilateral trade trajectories**) paired with official WTO mutual-membership entry years:
+   - **Treated (`1,500` pairs across `8` cohorts `{2005, 2007, 2008, 2012, 2013, 2014, 2015, 2016}`):** pairs that switch from non-mutual-WTO to mutual-WTO in year $g = \max(\text{wto}_i, \text{wto}_j) \in [2005, 2016]$, stratified proportionally by cohort in deterministic SHA-256 hash order.
+   - **Strictly never-treated controls (`1,500` pairs, `g = 0`):** pairs where at least one partner is a sovereign non-WTO state through Dec 31, 2023 (spanning `158` unique exporters and `157` unique importers, selected in deterministic SHA-256 hash order). Already-mutually-WTO pre-2004 pairs, 2004 accessions (`NPL`/`KHM`), and non-sovereign territories are excluded.
+   - **Variables & empirical profile:** outcome $y_{ijt} = \log(\text{total\_value}_{ijt})$, strictly pre-sample baseline covariate $x_{ij,0} = \log(\text{total\_value}_{ij,2003})$, `152` `ATT(g,t)` cells, `30` event-study horizons **`e = -11..+18`**. CS21 DRIMP yields flat pre-trends (`e = -5..-1` between `-0.019` and `+0.086`, all inside the uniform 95% band), gradual post-accession phase-in (`e = 0: -0.003`, `e = +5: +0.158`, `e = +10: +0.548`), and overall $\widehat{\text{ATT}}_{\text{simple}} = +0.3623$ (pair-clustered $\widehat{\text{SE}} = 0.0441$, $z = 8.22$, uniform 95% band critical value $\hat{c}_{0.95} = 3.033$).
+   - **Honest scope disclosure:** directed trade pairs share exporter and importer partners (dyadic network dependence), and far horizons (`e = +15..+18`) reflect compositional cohort shifts (only 2005–2008 cohorts observed). Unit-clustered SEs treat pairs as independent; accordingly, this panel serves as a real-data empirical specification check and a large-scale 152-cell / `B = 9,999` compute benchmark, not a dyadic-clustered causal proof of WTO gains.
 
 ---
 
 ## 5. Inside the `33,148-Byte` Binary: 4×4 NEON GEMM & Raw `exp()`
 
-- **Binary footprint:** `33,148 bytes` (`32.37 KiB`), `2,964` raw AArch64 + NEON instruction words, `520 B` rodata, inline SHA-256 `LC_CODE_SIGNATURE` (`codesign -vvv` valid), `nm -u` completely empty, zero `mov x*, sp` instructions, zero third-party libraries.
+- **Binary footprint:** `33,148 bytes` (`32.37 KiB`), `3,104` raw AArch64 + NEON instruction words, `540 B` rodata, inline SHA-256 `LC_CODE_SIGNATURE` (`codesign -vvv` valid), `nm -u` completely empty, zero `mov x*, sp` or `mov x*, xzr` reg-31 aliasing bugs, zero third-party libraries.
+- **Safety & input validation:** validates magic, payload byte length (`file_size >= 64 + 8*(T + n_cohorts + N + T*N + K*N)`), dimension bounds (`1 <= N <= 1e6`, `2 <= T <= 1e4`, `K <= 15` matching the 16×16 solver scratchpad), checked anonymous `mmap` carry flag, missing `g - 1` base period, empty cohorts/controls, singular linear/matrix solves (exit `6`), IPT/MAP non-convergence (exit `7`), and `nan`/`inf`/`-inf` formatting guards.
 - **Pure raw ARM64 FP64 `exp(x)` (`_exp_f64`):** Cody-Waite $\ln(2)$ split range reduction + degree-13 Horner FMA polynomial + IEEE-754 $2^k$ exponent bit shift (`2.20e-16` max relative error on `[-30, 30]`, zero `libm`).
-- **Actual live `otool -tv build/silicon_stagdid` disassembly of the 4×4 NEON bootstrap core (`0x1000026e8..0x100002750`):**
+- **Actual live `otool -tv build/silicon_stagdid` disassembly of the 4×4 NEON bootstrap core (`0x100002834..0x10000289c`):**
 
 ```asm
-00000001000026e8  lsr       x11, x20, #1          ; N_pad / 2 NEON 128-bit FP64 pairs
-00000001000026ec  ldr       q0, [x0], #0x10       ; Psi_tilde[j+0, i:i+2]
-00000001000026f0  ldr       q1, [x1], #0x10       ; Psi_tilde[j+1, i:i+2]
-00000001000026f4  ldr       q2, [x2], #0x10       ; Psi_tilde[j+2, i:i+2]
-00000001000026f8  ldr       q3, [x3], #0x10       ; Psi_tilde[j+3, i:i+2]
-00000001000026fc  ldr       q4, [x4], #0x10       ; W_boot[b+0, i:i+2]
-0000000100002700  ldr       q5, [x5], #0x10       ; W_boot[b+1, i:i+2]
-0000000100002704  ldr       q6, [x6], #0x10       ; W_boot[b+2, i:i+2]
-0000000100002708  ldr       q7, [x7], #0x10       ; W_boot[b+3, i:i+2]
-000000010000270c  fmla.2d   v16, v0, v4           ; 4x4 outer product -> v16..v31
-...                                               ; (16 fmla.2d = 32 FP64 FLOPs / iter)
-0000000100002748  fmla.2d   v31, v3, v7
-000000010000274c  subs      x11, x11, #0x1
-0000000100002750  b.ne      0x1000026ec
+0000000100002834  lsr       x11, x20, #1          ; N_pad / 2 NEON 128-bit FP64 pairs
+0000000100002838  ldr       q0, [x0], #0x10       ; Psi_tilde[j+0, i:i+2]
+000000010000283c  ldr       q1, [x1], #0x10       ; Psi_tilde[j+1, i:i+2]
+0000000100002840  ldr       q2, [x2], #0x10       ; Psi_tilde[j+2, i:i+2]
+0000000100002844  ldr       q3, [x3], #0x10       ; Psi_tilde[j+3, i:i+2]
+0000000100002848  ldr       q4, [x4], #0x10       ; W_boot[b+0, i:i+2]
+000000010000284c  ldr       q5, [x5], #0x10       ; W_boot[b+1, i:i+2]
+0000000100002850  ldr       q6, [x6], #0x10       ; W_boot[b+2, i:i+2]
+0000000100002854  ldr       q7, [x7], #0x10       ; W_boot[b+3, i:i+2]
+0000000100002858  fmla.2d   v16, v0, v4           ; 4x4 outer product -> v16..v31
+...                                               ; (16 fmla.2d = 32 FMAs = 64 FP64 FLOPs / iter)
+0000000100002894  fmla.2d   v31, v3, v7
+0000000100002898  subs      x11, x11, #0x1
+000000010000289c  b.ne      0x100002838
 ```
 
 ---
@@ -130,28 +139,33 @@ Zero synthetic or mock data. Every binary is generated deterministically by `scr
 ## 6. Honest Scope: Not Supported & Where This Repo Loses
 
 - **Where `silicon_stagdid` loses:**
-  - **Multi-core C (`c_stagdid_mt`)** uses all 10 Apple Silicon cores via `pthreads` and beats our single-core raw ARM64 binary by **`1.34×` on M4 (`72.2 ms` vs. `97.1 ms`)** and **`1.87×` on M5 (`62.4 ms` vs. `116.9 ms`)** on the 60k `B = 9,999` bootstrap. Raw ARM64 stays single-threaded to avoid linking `libpthread`.
-  - On the tiny **BJS24 `mpdta`** run (`0.25 ms` compute), scalar `clang -O3` (`0.21 ms`) edges out raw ARM64 by `1.22×` because the 2,500-row MAP loop is not SIMD-vectorized.
-- **Not supported in v0.1.0:**
-  - Repeated cross-sections (`panel` only; balanced panels with equally spaced periods).
-  - Unbalanced panels with missing unit-period cells, sampling weights, or cluster-level aggregation above the unit `i`.
-  - Anticipation periods ($\delta > 0$), universal pre-treatment base (`long2`), inverse-probability-weighted (`ipw`/`stdipw`) without outcome regression, or time-varying covariates in BJS24 (`mode 3` is unconditional TWFE imputation).
-  - Sun & Abraham (2021) `eventstudyinteract` (distinct IW estimator; not implemented in this binary).
+  - **Matched `4×4` NEON C (`c_stagdid_simd`)** implements the exact same 4×4 NEON register tiling via `<arm_neon.h>` and beats single-core raw ARM64 by **`1.16×–1.17×` on 60k compute** (`62.8 ms` vs. `72.8 ms` on M5; `63.9 ms` vs. `75.1 ms` on M4) and **`1.22×–1.24×` on `mpdta`** because LLVM schedules vector loads/FMAs and optimizes scalar setup loops better than hand-emitted code.
+  - **Multi-core C (`c_stagdid_mt`)** uses all 10 Apple Silicon cores via `pthreads` + 4×4 NEON and beats single-core raw ARM64 by **`2.49×` on M4 (`30.1 ms` vs. `75.1 ms`)** and **`2.91×` on M5 (`25.0 ms` vs. `72.8 ms`)** on 60k compute. Raw ARM64 stays single-threaded to avoid linking `libpthread`.
+  - **Python NumPy / Accelerate BLAS** nearly ties raw ARM64 on 60k compute (`79.7 ms` vs. `72.8 ms` on M5, `1.09×`), though it costs `1.70×` end-to-end (`132.3 ms` vs. `77.8 ms`) and **`54.1×` more RAM (`345.3 MiB` vs. `6.38 MiB`)**.
+  - On small workloads (`mpdta`), gains over `1×4` C shrink to **`1.63×–1.66×`**, and on scalar **BJS24 `mpdta`** (`0.24 ms` compute), `clang -O3` (`0.20 ms`) beats raw ARM64 by `1.22×–1.24×` because non-bootstrap estimation loops (IPT Newton-Raphson, WLS, BJS MAP) are scalar FP64 rather than SIMD-vectorized.
+- **Technical & econometric limitations:**
+  - **Fixed covariate capacity:** `K <= 15` (`P_dim <= 16` fixed 16×16 Gauss-Jordan scratchpad); larger `K` exits cleanly with status `5`. Singular covariate matrices, empty cohorts/controls, missing `g - 1` base periods, or units with zero untreated periods in BJS exit with status `6`; unconverged IPT (>50 iters) or MAP (>500 iters) exits with status `7`.
+  - **OS portability risk:** direct macOS ARM64 XNU `svc #0x80` syscall numbers (`open`, `lseek`, `mmap`, `munmap`, `write`, `close`, `exit`) are not part of Apple's stable public ABI (unlike `libSystem` wrappers) and could break on future macOS releases.
+  - **Not supported:** repeated cross-sections, unbalanced panels / missing unit-period cells, sampling weights, higher-level or two-way dyadic clustering (note dyadic dependence on bilateral trade pairs above), anticipation periods ($\delta > 0$), universal pre-treatment base (`long2`), pure IPW/STDIPW without outcome regression, time-varying covariates in BJS24 (`mode 3` is unconditional TWFE imputation), or Sun & Abraham (2021) `eventstudyinteract`.
+  - **BJS24 Theorem 3 qualifications:** BJS Theorem 3 conservative unit-clustered SEs rely on large-sample asymptotics with independent cluster-level errors and cohort-time demeaned residual variance estimation; see Borusyak, Jaravel & Spiess (2024) for exact regularity conditions.
 
 ---
 
 ## 7. Reproduce Everything
 
 ```bash
-# Run all 6 verification gates (zero .github/workflows, emit silicon binary, compile C baselines,
-# ruff lint, 23 pytest parity/encoder/hygiene tests, SHA-256 dataset manifest verification):
+# Run all 6 verification gates (zero .github/workflows, emit silicon binary, compile all 3 C baselines,
+# ruff lint, 29 pytest parity/Mammen/distinct-history/guard/hygiene tests, SHA-256 manifest verification):
 bash scripts/verify.sh
 
-# Run local Apple Silicon benchmark suite:
+# Run local Apple Silicon interleaved 5-way benchmark suite:
 uv run --with numpy python3 benchmarks/run_benchmarks.py
 
 # Regenerate dual-panel publication chart (assets/benchmark_stagdid.png):
 uv run --with numpy,matplotlib python3 benchmarks/make_charts.py
+
+# Rebuild genuine 60k BACI x WTO dataset from CEPII BACI HS96 V202601 CSVs or parquet:
+uv run --with pyarrow,pandas,numpy python3 scripts/build_data.py --baci-dir /path/to/baci_hs96_v202601
 
 # CLI usage: ./build/silicon_stagdid <data.bin> [flags] [B_boot]
 # flags bits: 0..1 = {0:uncond, 1:reg, 2:drimp, 3:bjs}; bit 2 (+4) = not-yet-treated; bit 3 (+8) = Mammen
@@ -168,4 +182,5 @@ uv run --with numpy,matplotlib python3 benchmarks/make_charts.py
 - Callaway, B., & Sant'Anna, P. H. C. (2021). *Difference-in-Differences with multiple time periods*. Journal of Econometrics, 225(2), 200–230.
 - Sant'Anna, P. H. C., & Zhao, J. (2020). *Doubly robust difference-in-differences estimators*. Journal of Econometrics, 219(1), 101–122.
 - Borusyak, K., Jaravel, X., & Spiess, J. (2024). *Revisiting Event-Study Designs: Robust and Efficient Estimation*. Review of Economic Studies, 91(6), 3253–3285.
+- Gaulier, G., & Zignago, S. (2010). *BACI: International Trade Database at the Product-Level*. CEPII Working Paper N°2010-23 (HS96 V202601 release, Etalab 2.0).
 - Rios-Avila, F., Callaway, B., & Sant'Anna, P. H. C. (2021). `csdid` (Stata v1.81).

@@ -38,9 +38,16 @@ from silicon.runtime_helpers import (
 )
 
 MAGIC_U64 = struct.unpack("<Q", b"C2SDID01")[0]
-MAMMEN_THRESH = 0xB955889E2A5C4834
+# Exact 64-bit threshold for Mammen two-point probability p = (1 + 1/sqrt(5)) / 2:
+# round(p * 2^64) = 13348189408090370667 = 0xB93E4B8B7FDBB26B (err = 1.14e-20)
+MAMMEN_THRESH = 0xB93E4B8B7FDBB26B
 MAMMEN_LO = -0.61803398874989484820
 MAMMEN_HI = 1.61803398874989484820
+MAX_K_COVS = 15
+MAX_N_UNITS = 1_000_000
+MAX_T_PERIODS = 10_000
+MAX_N_COHORTS = 1_000
+MAX_B_BOOT = 10_000_000
 
 # Immutable control-block offsets anchored at X28 (allocated as sp + 16; NEVER mov x28, sp!)
 STATE = 28
@@ -447,6 +454,14 @@ def _emit_invert_matrix_subroutine(asm: Arm64Asm) -> None:
     asm.b("_im_piv_loop")
     asm.label("_im_piv_done")
 
+    # Singularity check: maxv < 1e-18 -> return x0 = 1
+    asm.ldr_d_lit(1, "c_eps18")
+    asm.fcmp_d(0, 1)
+    asm.b_cond("ge", "_im_not_sing")
+    asm.movz(0, 1)
+    asm.b("_im_ret")
+    asm.label("_im_not_sing")
+
     asm.cmp(24, 23)
     asm.b_cond("eq", "_im_noswap")
     asm.mul(10, 23, 20)
@@ -515,7 +530,7 @@ def _emit_invert_matrix_subroutine(asm: Arm64Asm) -> None:
     asm.movz(9, 0)
     asm.label("_im_ext_r")
     asm.cmp(9, 19)
-    asm.b_cond("ge", "_im_ret")
+    asm.b_cond("ge", "_im_ok")
     asm.mul(10, 9, 20)
     asm.mul(11, 9, 19)
     asm.movz(12, 0)
@@ -533,6 +548,8 @@ def _emit_invert_matrix_subroutine(asm: Arm64Asm) -> None:
     asm.add_imm(9, 9, 1)
     asm.b("_im_ext_r")
 
+    asm.label("_im_ok")
+    asm.movz(0, 0)
     asm.label("_im_ret")
     asm.ldp_post(23, 24, SP, 16)
     asm.ldp_post(21, 22, SP, 16)
@@ -710,6 +727,24 @@ def _emit_bjs_section(asm: Arm64Asm) -> None:
     asm.b("_bjs_m_t")
     asm.label("_bjs_m_done")
 
+    # Guard: must have at least 1 treated observation
+    asm.cbnz(12, "_bjs_has_tr")
+    emit_exit(asm, 6)
+    asm.label("_bjs_has_tr")
+
+    # Guard: every unit must have at least 1 untreated observation so alpha_i is identified
+    asm.movz(14, 0)
+    asm.label("_bjs_chk_cnti")
+    asm.cmp(14, 19)
+    asm.b_cond("ge", "_bjs_cnti_ok")
+    asm.ldr_reg_lsl3(15, 25, 14)
+    asm.cbnz(15, "_bjs_cnti_next")
+    emit_exit(asm, 6)
+    asm.label("_bjs_cnti_next")
+    asm.add_imm(14, 14, 1)
+    asm.b("_bjs_chk_cnti")
+    asm.label("_bjs_cnti_ok")
+
     _st(asm, 12, S_BJS_NTREAT)
     asm.add_imm(13, 13, 1)  # n_es = max_e + 1
     _st(asm, 13, S_NES)
@@ -824,6 +859,11 @@ def _emit_bjs_section(asm: Arm64Asm) -> None:
     asm.b_cond("lt", "_bjs_map_done")
     asm.subs_imm(7, 7, 1)
     asm.b_cond("ne", "_bjs_map_iter")
+    # Exhausted 500 MAP iterations: reject if residual max_diff >= 1e-10
+    asm.ldr_d_lit(5, "c_tol10")
+    asm.fcmp_d(6, 5)
+    asm.b_cond("lt", "_bjs_map_done")
+    emit_exit(asm, 7)
     asm.label("_bjs_map_done")
 
     # Compute tau[t*N+i] = Y - (alpha[i] + lam[t]), eps = tau on Omega_0, sum_all on Omega_1
@@ -1137,6 +1177,10 @@ def _emit_bjs_section(asm: Arm64Asm) -> None:
     asm.b_cond("lt", "_bjs_ws_done")
     asm.subs_imm(3, 3, 1)
     asm.b_cond("ne", "_bjs_ws_iter")
+    asm.ldr_d_lit(2, "c_tol10")
+    asm.fcmp_d(6, 2)
+    asm.b_cond("lt", "_bjs_ws_done")
+    emit_exit(asm, 7)
     asm.label("_bjs_ws_done")
 
     # var_sum = sum_i (sum_t v_{it} * eps_{it})^2
@@ -1201,6 +1245,7 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     asm.add_f64_const("c_one", 1.0)
     asm.add_f64_const("c_neg_one", -1.0)
     asm.add_f64_const("c_eps18", 1e-18)
+    asm.add_f64_const("c_tol10", 1e-10)
     asm.add_f64_const("c_tol13", 1e-13)
     asm.add_f64_const("c_tol14", 1e-14)
     asm.add_f64_const("c_q95", 0.95)
@@ -1280,11 +1325,50 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     asm.ubfx(11, 8, 3, 1)
     _st(asm, 11, S_BOOTTYPE)
 
-    # Derived dimensions
+    # Derived dimensions + strict header & payload-length validation
     _ld(asm, 2, S_N)
     _ld(asm, 3, S_T)
     _ld(asm, 4, S_K)
     _ld(asm, 5, S_NCOH)
+    _ld(asm, 6, S_BBOOT)
+
+    # Require: 1 <= N <= MAX_N_UNITS, 2 <= T <= MAX_T_PERIODS, K <= 15,
+    #          1 <= n_cohorts <= MAX_N_COHORTS, B_boot <= MAX_B_BOOT
+    asm.cbz(2, "_hdr_bad")
+    asm.mov_imm64(13, MAX_N_UNITS)
+    asm.cmp(2, 13)
+    asm.b_cond("hi", "_hdr_bad")
+    asm.cmp_imm(3, 2)
+    asm.b_cond("lo", "_hdr_bad")
+    asm.mov_imm64(13, MAX_T_PERIODS)
+    asm.cmp(3, 13)
+    asm.b_cond("hi", "_hdr_bad")
+    asm.cmp_imm(4, MAX_K_COVS)
+    asm.b_cond("hi", "_hdr_bad")
+    asm.cbz(5, "_hdr_bad")
+    asm.mov_imm64(13, MAX_N_COHORTS)
+    asm.cmp(5, 13)
+    asm.b_cond("hi", "_hdr_bad")
+    asm.mov_imm64(13, MAX_B_BOOT)
+    asm.cmp(6, 13)
+    asm.b_cond("hi", "_hdr_bad")
+
+    # Exact payload byte check: expected = 64 + 8 * (T + n_cohorts + N + T*N + K*N)
+    # Safe from uint64 overflow under the strict bounds above.
+    asm.add(13, 3, 5)  # T + n_cohorts
+    asm.add(13, 13, 2)  # + N
+    asm.mul(14, 3, 2)  # T * N
+    asm.add(13, 13, 14)
+    asm.mul(14, 4, 2)  # K * N
+    asm.add(13, 13, 14)
+    asm.lsl_imm(13, 13, 3)  # * 8
+    asm.add_imm(13, 13, 64)  # + 64 header bytes
+    _ld(asm, 14, S_FILE_SIZE)
+    asm.cmp(14, 13)
+    asm.b_cond("hs", "_hdr_ok")
+    asm.label("_hdr_bad")
+    emit_exit(asm, 5)
+    asm.label("_hdr_ok")
 
     # P_dim = (est == 0) ? 1 : (K + 1)
     asm.add_imm(12, 4, 1)
@@ -1442,6 +1526,10 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     asm.add_imm(12, 12, 1)
     asm.b("_cp_i")
     asm.label("_cp_store")
+    # Guard against empty cohort (prevents division by zero in 1 / pG)
+    asm.cbnz(11, "_cp_nonempty")
+    emit_exit(asm, 6)
+    asm.label("_cp_nonempty")
     asm.ucvtf_d_x(0, 11)
     asm.fmul_d(0, 0, 8)
     asm.str_d_reg_lsl3(0, 24, 9)
@@ -1480,10 +1568,10 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     asm.b("_gi_loop")
     asm.label("_gi_done")
 
-    # Find g_base_ti where t_vals[ti] == g - 1 -> x27
+    # Find g_base_ti where t_vals[ti] == g - 1 -> x27 (fail with code 6 if absent)
     asm.sub_imm(11, 26, 1)
     _ld(asm, 10, S_TVALS)
-    asm.movz(27, 0)
+    asm.movn(27, 0)  # sentinel = -1 (not found)
     asm.movz(12, 0)
     asm.label("_gb_loop")
     asm.cmp(12, 20)
@@ -1497,6 +1585,10 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     asm.add_imm(12, 12, 1)
     asm.b("_gb_loop")
     asm.label("_gb_done")
+    asm.cmn_imm(27, 1)
+    asm.b_cond("ne", "_gb_ok")
+    emit_exit(asm, 6)
+    asm.label("_gb_ok")
 
     # Inner time loop ti = 1..T-1 (stored in x21 during inner loop)
     asm.movz(21, 1)
@@ -1562,6 +1654,11 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     asm.add_imm(9, 9, 1)
     asm.b("_ci_loop")
     asm.label("_ci_done")
+
+    # Guard empty control group (prevents division by zero in 1 / pC)
+    asm.cbnz(15, "_ci_nonempty")
+    emit_exit(asm, 6)
+    asm.label("_ci_nonempty")
 
     # d11 = pC = nC / N, d12 = inv_pC = 1 / pC
     asm.ucvtf_d_x(11, 15)
@@ -1768,12 +1865,18 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     _mat_addr(asm, 2, M_B)
     _mat_addr(asm, 3, M_SOL)
     asm.bl("_solve_linear")
+    asm.cbz(0, "_reg_sl_ok")
+    emit_exit(asm, 6)
+    asm.label("_reg_sl_ok")
 
     # EXX_inv = invert_matrix(P_dim, M_EXX, M_EXXINV)
     asm.mov(0, 24)
     _mat_addr(asm, 1, M_EXX)
     _mat_addr(asm, 2, M_EXXINV)
     asm.bl("_invert_matrix")
+    asm.cbz(0, "_reg_im_ok")
+    emit_exit(asm, 6)
+    asm.label("_reg_im_ok")
 
     # proj = EXX_inv * M1
     _mat_addr(asm, 6, M_EXXINV)
@@ -1994,7 +2097,9 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     _mat_addr(asm, 2, M_GRAD)
     _mat_addr(asm, 3, M_STEP)
     asm.bl("_solve_linear")
-    asm.cbnz(0, "_dr_nr_done")
+    asm.cbz(0, "_dr_nr_sl_ok")
+    emit_exit(asm, 6)
+    asm.label("_dr_nr_sl_ok")
 
     # gamma += step; check max |step| < 1e-13
     _mat_addr(asm, 6, M_GAMMA)
@@ -2019,6 +2124,11 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     asm.b_cond("lt", "_dr_nr_done")
     asm.subs_imm(23, 23, 1)
     asm.b_cond("ne", "_dr_nr_iter")
+    # Exhausted 50 IPT Newton iterations without converging: exit code 7
+    asm.ldr_d_lit(1, "c_tol10")
+    asm.fcmp_d(5, 1)
+    asm.b_cond("lt", "_dr_nr_done")
+    emit_exit(asm, 7)
     asm.label("_dr_nr_done")
 
     # WLS on controls using w_ipt[i] = exp(X_i . gamma)
@@ -2101,11 +2211,18 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     asm.b("_dr_wls_i")
 
     asm.label("_dr_wls_solve")
+    asm.fcmp_d_zero(13)
+    asm.b_cond("gt", "_dr_wc_ok")
+    emit_exit(asm, 6)
+    asm.label("_dr_wc_ok")
     asm.mov(0, 24)
     _mat_addr(asm, 1, M_A)
     _mat_addr(asm, 2, M_B)
     _mat_addr(asm, 3, M_SOL)
     asm.bl("_solve_linear")
+    asm.cbz(0, "_dr_wls_ok")
+    emit_exit(asm, 6)
+    asm.label("_dr_wls_ok")
 
     # inv_mean_wC = N / sum_wC -> d13
     asm.ucvtf_d_x(0, 19)
@@ -2239,6 +2356,10 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     asm.add_imm(9, 9, 1)
     asm.b("_simp_s1")
     asm.label("_simp_s1_d")
+    asm.fcmp_d_zero(9)
+    asm.b_cond("gt", "_simp_spg_ok")
+    emit_exit(asm, 6)
+    asm.label("_simp_spg_ok")
     asm.fdiv_d(10, 10, 9)  # d10 = att_simple
     _st_d(asm, 10, S_ATT_SIMPLE)
 
@@ -2493,10 +2614,6 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     asm.lsl_imm(0, 20, 2)
     _zero_dyn_qwords(asm, 24, 0, "wbuf_init")
 
-    asm.lsl_imm(18, 20, 3)  # x18 = stride_bytes = N_pad * 8 (safe? Wait: x18 is platform reserved on Darwin!)
-    # NEVER touch x18 on macOS arm64! Use x17/recompute instead!
-    asm.words.pop()  # remove x18 line immediately — use stack or recompute in x17!
-
     asm.movz(12, 0)  # x12 = b (replication index)
     asm.label("_bt_loop")
     asm.cmp(12, 22)
@@ -2529,7 +2646,6 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     asm.cbnz(15, "_bt_rad_bit")
     _emit_splitmix64_inline(asm, 23, 16, 17)  # x16 = bits
     asm.label("_bt_rad_bit")
-    asm.tst_bit = None
     asm.movz(14, 1)
     asm.and_reg(15, 16, 14)
     asm.lsr_imm(16, 16, 1)
@@ -2599,7 +2715,7 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     asm.ldr_q_post(5, 5, 16)
     asm.ldr_q_post(6, 6, 16)
     asm.ldr_q_post(7, 7, 16)
-    # 16 NEON 2xFP64 FMAs = 32 FLOPs per 8 loads!
+    # 16 NEON 2xFP64 FMAs = 32 FMAs = 64 FLOPs per 8 vector loads!
     for r_i in range(4):
         for c_i in range(4):
             asm.fmla_2d(16 + r_i * 4 + c_i, r_i, 4 + c_i)

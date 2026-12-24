@@ -1,10 +1,12 @@
 /*
- * Multi-core pthread C -O3 -mcpu=native baseline for stagdid-silicon.
- * Parallelizes the B=9,999 multiplier bootstrap across all CPU cores with
- * exact per-chunk SplitMix64 jump-ahead so outputs match single-core C, Python,
- * and raw ARM64 bit-for-bit (Class C parity with shared draws).
+ * Multi-core pthread + 4x4 NEON C (-O3 -mcpu=native) baseline for stagdid-silicon.
+ * Parallelizes the B=9,999 multiplier bootstrap across all CPU cores with exact
+ * per-chunk SplitMix64 jump-ahead and 4x4 NEON FP64 register blocking so outputs
+ * match single-core C, Python, and raw ARM64 bit-for-bit (Class C parity with
+ * shared draws). Also supports Mode 3 (BJS24 imputation DiD).
  */
 
+#include <arm_neon.h>
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
@@ -18,9 +20,17 @@
 #include <unistd.h>
 
 #define MAGIC_U64 0x3130444944533243ULL
-#define MAMMEN_THRESH 0xB955889E2A5C4834ULL
+/* Exact 64-bit threshold for Mammen probability p = (1 + 1/sqrt(5)) / 2:
+ * round(p * 2^64) = 13348189408090370667 = 0xB93E4B8B7FDBB26B (err = 1.14e-20) */
+#define MAMMEN_THRESH 0xB93E4B8B7FDBB26BULL
 #define MAMMEN_LO (-0.61803398874989484820)
 #define MAMMEN_HI (1.61803398874989484820)
+
+#define MAX_K_COVS 15ULL
+#define MAX_N_UNITS 1000000ULL
+#define MAX_T_PERIODS 10000ULL
+#define MAX_N_COHORTS 1000ULL
+#define MAX_B_BOOT 10000000ULL
 
 typedef struct {
     uint64_t magic, N, T, K, n_cohorts, B_boot, seed, flags;
@@ -39,6 +49,19 @@ static inline double now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
 }
 
+static int validate_header(const Header *h, size_t file_size, uint64_t B_boot) {
+    if (h->magic != MAGIC_U64) return 4;
+    if (h->N == 0 || h->N > MAX_N_UNITS) return 5;
+    if (h->T < 2 || h->T > MAX_T_PERIODS) return 5;
+    if (h->K > MAX_K_COVS) return 5;
+    if (h->n_cohorts == 0 || h->n_cohorts > MAX_N_COHORTS) return 5;
+    if (B_boot > MAX_B_BOOT) return 5;
+    uint64_t words = h->T + h->n_cohorts + h->N + h->T * h->N + h->K * h->N;
+    uint64_t expected = sizeof(Header) + words * sizeof(uint64_t);
+    if ((uint64_t)file_size < expected) return 5;
+    return 0;
+}
+
 static int solve_linear(int p, double *A, double *b, double *x) {
     double aug[16][17];
     for (int i = 0; i < p; i++) {
@@ -52,7 +75,7 @@ static int solve_linear(int p, double *A, double *b, double *x) {
             double v = fabs(aug[r][col]);
             if (v > maxv) { maxv = v; piv = r; }
         }
-        if (maxv < 1e-18) return -1;
+        if (!(maxv >= 1e-18)) return -1;
         if (piv != col) {
             for (int j = col; j <= p; j++) {
                 double tmp = aug[col][j]; aug[col][j] = aug[piv][j]; aug[piv][j] = tmp;
@@ -85,7 +108,7 @@ static int invert_matrix(int p, const double *A, double *Ainv) {
             double v = fabs(aug[r][col]);
             if (v > maxv) { maxv = v; piv = r; }
         }
-        if (maxv < 1e-18) return -1;
+        if (!(maxv >= 1e-18)) return -1;
         if (piv != col) {
             for (int j = 0; j < 2 * p; j++) {
                 double tmp = aug[col][j]; aug[col][j] = aug[piv][j]; aug[piv][j] = tmp;
@@ -107,6 +130,190 @@ static int invert_matrix(int p, const double *A, double *Ainv) {
 static int cmp_double(const void *a, const void *b) {
     double da = *(const double *)a, db = *(const double *)b;
     return (da > db) - (da < db);
+}
+
+static int run_bjs(
+    size_t N, size_t T, size_t n_cohorts, const int64_t *t_vals,
+    const int64_t *cohort_vals, const int64_t *g_unit, const double *Y,
+    uint64_t flags
+) {
+    uint8_t *unt = (uint8_t *)calloc(N * T, 1);
+    size_t *cnt_i = (size_t *)calloc(N, sizeof(size_t));
+    size_t *cnt_t = (size_t *)calloc(T, sizeof(size_t));
+    double *alpha = (double *)calloc(N, sizeof(double));
+    double *lam = (double *)calloc(T, sizeof(double));
+    double *tau = (double *)malloc(N * T * sizeof(double));
+    double *eps = (double *)calloc(N * T, sizeof(double));
+    double *rhs_i = (double *)malloc(N * sizeof(double));
+    double *rhs_t = (double *)malloc(T * sizeof(double));
+    double *a_w = (double *)malloc(N * sizeof(double));
+    double *b_w = (double *)malloc(T * sizeof(double));
+    double *w_mat = (double *)malloc(N * T * sizeof(double));
+    size_t max_es_cap = 2 * T + 4;
+    double *es_att = (double *)calloc(max_es_cap, sizeof(double));
+    double *es_se = (double *)calloc(max_es_cap, sizeof(double));
+    if (!unt || !cnt_i || !cnt_t || !alpha || !lam || !tau || !eps ||
+        !rhs_i || !rhs_t || !a_w || !b_w || !w_mat || !es_att || !es_se) {
+        return 3;
+    }
+
+    double t0_ms = now_ms();
+
+    size_t n_treated = 0;
+    int64_t max_e = -1;
+    for (size_t t = 0; t < T; t++) {
+        int64_t tv = t_vals[t];
+        for (size_t i = 0; i < N; i++) {
+            int64_t gi = g_unit[i];
+            if (gi == 0 || tv < gi) {
+                unt[t * N + i] = 1;
+                cnt_i[i]++;
+                cnt_t[t]++;
+            } else {
+                n_treated++;
+                int64_t e = tv - gi;
+                if (e > max_e) max_e = e;
+            }
+        }
+    }
+    if (n_treated == 0) return 6;
+    for (size_t i = 0; i < N; i++) if (cnt_i[i] == 0) return 6;
+
+    double last_diff = 0.0;
+    for (int iter = 0; iter < 500; iter++) {
+        double max_diff = 0.0;
+        for (size_t i = 0; i < N; i++) {
+            double s = 0.0;
+            for (size_t t = 0; t < T; t++) if (unt[t * N + i]) s += Y[t * N + i] - lam[t];
+            double na = s / (double)cnt_i[i];
+            double d = fabs(na - alpha[i]);
+            if (d > max_diff) max_diff = d;
+            alpha[i] = na;
+        }
+        for (size_t t = 0; t < T; t++) {
+            if (cnt_t[t] == 0) continue;
+            double s = 0.0;
+            for (size_t i = 0; i < N; i++) if (unt[t * N + i]) s += Y[t * N + i] - alpha[i];
+            double nl = s / (double)cnt_t[t];
+            double d = fabs(nl - lam[t]);
+            if (d > max_diff) max_diff = d;
+            lam[t] = nl;
+        }
+        double sh = lam[0];
+        for (size_t t = 0; t < T; t++) lam[t] -= sh;
+        for (size_t i = 0; i < N; i++) alpha[i] += sh;
+        last_diff = max_diff;
+        if (max_diff < 1e-14) break;
+    }
+    if (last_diff >= 1e-10) return 7;
+
+    double sum_all = 0.0;
+    for (size_t t = 0; t < T; t++) {
+        for (size_t i = 0; i < N; i++) {
+            double r = Y[t * N + i] - (alpha[i] + lam[t]);
+            tau[t * N + i] = r;
+            if (unt[t * N + i]) eps[t * N + i] = r;
+            else sum_all += r;
+        }
+    }
+    double att_all = sum_all / (double)n_treated;
+
+    for (size_t k = 0; k < n_cohorts; k++) {
+        int64_t g = cohort_vals[k];
+        for (size_t t = 0; t < T; t++) {
+            if (t_vals[t] < g) continue;
+            double s = 0.0;
+            size_t c = 0;
+            for (size_t i = 0; i < N; i++) if (g_unit[i] == g) { s += tau[t * N + i]; c++; }
+            double mu = (c > 0) ? (s / (double)c) : 0.0;
+            for (size_t i = 0; i < N; i++) if (g_unit[i] == g) eps[t * N + i] = tau[t * N + i] - mu;
+        }
+    }
+
+    size_t n_es = (max_e >= 0) ? (size_t)(max_e + 1) : 0;
+    double se_overall = 0.0;
+    for (size_t target = 0; target <= n_es; target++) {
+        memset(w_mat, 0, N * T * sizeof(double));
+        memset(rhs_i, 0, N * sizeof(double));
+        memset(rhs_t, 0, T * sizeof(double));
+        size_t cnt_tr = 0;
+        double s_tau = 0.0;
+        for (size_t t = 0; t < T; t++) {
+            int64_t tv = t_vals[t];
+            for (size_t i = 0; i < N; i++) {
+                if (unt[t * N + i]) continue;
+                int match = (target == 0) ? 1 : ((tv - g_unit[i]) == (int64_t)(target - 1));
+                if (match) { cnt_tr++; s_tau += tau[t * N + i]; }
+            }
+        }
+        if (cnt_tr == 0) continue;
+        double wv = 1.0 / (double)cnt_tr;
+        if (target > 0) es_att[target - 1] = s_tau * wv;
+        for (size_t t = 0; t < T; t++) {
+            int64_t tv = t_vals[t];
+            for (size_t i = 0; i < N; i++) {
+                if (unt[t * N + i]) continue;
+                int match = (target == 0) ? 1 : ((tv - g_unit[i]) == (int64_t)(target - 1));
+                if (match) { w_mat[t * N + i] = wv; rhs_i[i] -= wv; rhs_t[t] -= wv; }
+            }
+        }
+        memset(a_w, 0, N * sizeof(double));
+        memset(b_w, 0, T * sizeof(double));
+        double w_last_diff = 0.0;
+        for (int iter = 0; iter < 500; iter++) {
+            double md = 0.0;
+            for (size_t i = 0; i < N; i++) {
+                double s = 0.0;
+                for (size_t t = 0; t < T; t++) if (unt[t * N + i]) s += b_w[t];
+                double na = (rhs_i[i] - s) / (double)cnt_i[i];
+                double d = fabs(na - a_w[i]);
+                if (d > md) md = d;
+                a_w[i] = na;
+            }
+            for (size_t t = 0; t < T; t++) {
+                if (cnt_t[t] == 0) continue;
+                double s = 0.0;
+                for (size_t i = 0; i < N; i++) if (unt[t * N + i]) s += a_w[i];
+                double nb = (rhs_t[t] - s) / (double)cnt_t[t];
+                double d = fabs(nb - b_w[t]);
+                if (d > md) md = d;
+                b_w[t] = nb;
+            }
+            double sh = b_w[0];
+            for (size_t t = 0; t < T; t++) b_w[t] -= sh;
+            for (size_t i = 0; i < N; i++) a_w[i] += sh;
+            w_last_diff = md;
+            if (md < 1e-14) break;
+        }
+        if (w_last_diff >= 1e-10) return 7;
+        double var_sum = 0.0;
+        for (size_t i = 0; i < N; i++) {
+            double sc = 0.0;
+            for (size_t t = 0; t < T; t++) {
+                double v = unt[t * N + i] ? (a_w[i] + b_w[t]) : w_mat[t * N + i];
+                sc += v * eps[t * N + i];
+            }
+            var_sum += sc * sc;
+        }
+        double se_val = sqrt(var_sum);
+        if (target == 0) se_overall = se_val;
+        else es_se[target - 1] = se_val;
+    }
+
+    double elapsed_ms = now_ms() - t0_ms;
+    printf("ESTIMATOR=%llu\nCONTROL=%llu\nBOOT_TYPE=%llu\nN_UNITS=%zu\nT_PERIODS=%zu\nN_COHORTS=%zu\nN_CELLS=0\nN_ES=%zu\nB_BOOT=0\n",
+           (unsigned long long)(flags & 3ULL), (unsigned long long)((flags >> 2) & 1ULL),
+           (unsigned long long)((flags >> 3) & 1ULL), N, T, n_cohorts, n_es);
+    printf("ATT_SIMPLE=%.17g\nSE_SIMPLE=%.17g\nCBAND_CRIT_ES=0\nCOMPUTE_MS=%.17g\n",
+           att_all, se_overall, elapsed_ms);
+    for (size_t e = 0; e < n_es; e++) {
+        printf("ES_E_%zu=%zu\nATT_ES_%zu=%.17g\nSE_ES_%zu=%.17g\n", e, e, e, es_att[e], e, es_se[e]);
+    }
+
+    free(unt); free(cnt_i); free(cnt_t); free(alpha); free(lam);
+    free(tau); free(eps); free(rhs_i); free(rhs_t); free(a_w); free(b_w);
+    free(w_mat); free(es_att); free(es_se);
+    return 0;
 }
 
 typedef struct {
@@ -143,18 +350,55 @@ static void *boot_worker(void *arg) {
         }
         double mx[4] = {0.0, 0.0, 0.0, 0.0};
         const double *w0 = W, *w1 = W + N_pad, *w2 = W + 2 * N_pad, *w3 = W + 3 * N_pad;
-        for (size_t j = 0; j < n_es; j++) {
-            const double *pj = t->psi_es + j * N_pad;
-            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-            for (size_t i = 0; i < N_pad; i++) {
-                double v = pj[i];
-                s0 += v * w0[i]; s1 += v * w1[i]; s2 += v * w2[i]; s3 += v * w3[i];
+        size_t j = 0;
+        for (; j + 4 <= n_es; j += 4) {
+            const double *p0 = t->psi_es + (j + 0) * N_pad;
+            const double *p1 = t->psi_es + (j + 1) * N_pad;
+            const double *p2 = t->psi_es + (j + 2) * N_pad;
+            const double *p3 = t->psi_es + (j + 3) * N_pad;
+            float64x2_t c00 = vdupq_n_f64(0.0), c01 = vdupq_n_f64(0.0), c02 = vdupq_n_f64(0.0), c03 = vdupq_n_f64(0.0);
+            float64x2_t c10 = vdupq_n_f64(0.0), c11 = vdupq_n_f64(0.0), c12 = vdupq_n_f64(0.0), c13 = vdupq_n_f64(0.0);
+            float64x2_t c20 = vdupq_n_f64(0.0), c21 = vdupq_n_f64(0.0), c22 = vdupq_n_f64(0.0), c23 = vdupq_n_f64(0.0);
+            float64x2_t c30 = vdupq_n_f64(0.0), c31 = vdupq_n_f64(0.0), c32 = vdupq_n_f64(0.0), c33 = vdupq_n_f64(0.0);
+            for (size_t i = 0; i < N_pad; i += 2) {
+                float64x2_t vp0 = vld1q_f64(p0 + i), vp1 = vld1q_f64(p1 + i);
+                float64x2_t vp2 = vld1q_f64(p2 + i), vp3 = vld1q_f64(p3 + i);
+                float64x2_t vw0 = vld1q_f64(w0 + i), vw1 = vld1q_f64(w1 + i);
+                float64x2_t vw2 = vld1q_f64(w2 + i), vw3 = vld1q_f64(w3 + i);
+                c00 = vfmaq_f64(c00, vp0, vw0); c01 = vfmaq_f64(c01, vp0, vw1);
+                c02 = vfmaq_f64(c02, vp0, vw2); c03 = vfmaq_f64(c03, vp0, vw3);
+                c10 = vfmaq_f64(c10, vp1, vw0); c11 = vfmaq_f64(c11, vp1, vw1);
+                c12 = vfmaq_f64(c12, vp1, vw2); c13 = vfmaq_f64(c13, vp1, vw3);
+                c20 = vfmaq_f64(c20, vp2, vw0); c21 = vfmaq_f64(c21, vp2, vw1);
+                c22 = vfmaq_f64(c22, vp2, vw2); c23 = vfmaq_f64(c23, vp2, vw3);
+                c30 = vfmaq_f64(c30, vp3, vw0); c31 = vfmaq_f64(c31, vp3, vw1);
+                c32 = vfmaq_f64(c32, vp3, vw2); c33 = vfmaq_f64(c33, vp3, vw3);
             }
-            double a0 = fabs(s0), a1 = fabs(s1), a2 = fabs(s2), a3 = fabs(s3);
-            if (a0 > mx[0]) mx[0] = a0;
-            if (a1 > mx[1]) mx[1] = a1;
-            if (a2 > mx[2]) mx[2] = a2;
-            if (a3 > mx[3]) mx[3] = a3;
+            double vals[4][4] = {
+                { fabs(vaddvq_f64(c00)), fabs(vaddvq_f64(c01)), fabs(vaddvq_f64(c02)), fabs(vaddvq_f64(c03)) },
+                { fabs(vaddvq_f64(c10)), fabs(vaddvq_f64(c11)), fabs(vaddvq_f64(c12)), fabs(vaddvq_f64(c13)) },
+                { fabs(vaddvq_f64(c20)), fabs(vaddvq_f64(c21)), fabs(vaddvq_f64(c22)), fabs(vaddvq_f64(c23)) },
+                { fabs(vaddvq_f64(c30)), fabs(vaddvq_f64(c31)), fabs(vaddvq_f64(c32)), fabs(vaddvq_f64(c33)) },
+            };
+            for (int r = 0; r < 4; r++)
+                for (int c = 0; c < 4; c++)
+                    if (vals[r][c] > mx[c]) mx[c] = vals[r][c];
+        }
+        for (; j < n_es; j++) {
+            const double *p0 = t->psi_es + j * N_pad;
+            float64x2_t c0 = vdupq_n_f64(0.0), c1 = vdupq_n_f64(0.0);
+            float64x2_t c2 = vdupq_n_f64(0.0), c3 = vdupq_n_f64(0.0);
+            for (size_t i = 0; i < N_pad; i += 2) {
+                float64x2_t vp0 = vld1q_f64(p0 + i);
+                c0 = vfmaq_f64(c0, vp0, vld1q_f64(w0 + i));
+                c1 = vfmaq_f64(c1, vp0, vld1q_f64(w1 + i));
+                c2 = vfmaq_f64(c2, vp0, vld1q_f64(w2 + i));
+                c3 = vfmaq_f64(c3, vp0, vld1q_f64(w3 + i));
+            }
+            double a0 = fabs(vaddvq_f64(c0)); if (a0 > mx[0]) mx[0] = a0;
+            double a1 = fabs(vaddvq_f64(c1)); if (a1 > mx[1]) mx[1] = a1;
+            double a2 = fabs(vaddvq_f64(c2)); if (a2 > mx[2]) mx[2] = a2;
+            double a3 = fabs(vaddvq_f64(c3)); if (a3 > mx[3]) mx[3] = a3;
         }
         for (uint64_t k = 0; k < chunk; k++) t->sup_t[b + k] = mx[k];
         b += chunk;
@@ -168,18 +412,20 @@ int main(int argc, char **argv) {
     int fd = open(argv[1], O_RDONLY);
     if (fd < 0) return 2;
     struct stat st;
-    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(Header)) return 2;
+    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(Header)) { close(fd); return 2; }
     void *mem = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (mem == MAP_FAILED) return 3;
 
     const Header *h = (const Header *)mem;
-    if (h->magic != MAGIC_U64) return 4;
-    size_t N = (size_t)h->N, T = (size_t)h->T, K = (size_t)h->K, n_cohorts = (size_t)h->n_cohorts;
     uint64_t B_boot = h->B_boot, seed = h->seed, flags = h->flags;
     if (argc >= 3) flags = strtoull(argv[2], NULL, 10);
     if (argc >= 4) B_boot = strtoull(argv[3], NULL, 10);
 
+    int vrc = validate_header(h, (size_t)st.st_size, B_boot);
+    if (vrc != 0) { munmap(mem, (size_t)st.st_size); return vrc; }
+
+    size_t N = (size_t)h->N, T = (size_t)h->T, K = (size_t)h->K, n_cohorts = (size_t)h->n_cohorts;
     const uint8_t *p = (const uint8_t *)mem + sizeof(Header);
     const int64_t *t_vals = (const int64_t *)p; p += T * sizeof(int64_t);
     const int64_t *cohort_vals = (const int64_t *)p; p += n_cohorts * sizeof(int64_t);
@@ -187,11 +433,17 @@ int main(int argc, char **argv) {
     const double *Y = (const double *)p; p += T * N * sizeof(double);
     const double *X = (const double *)p;
 
-    double t0_ms = now_ms();
     uint64_t est = flags & 3ULL, notyet = (flags >> 2) & 1ULL, boot_type = (flags >> 3) & 1ULL;
+    if (est == 3) {
+        int rc = run_bjs(N, T, n_cohorts, t_vals, cohort_vals, g_unit, Y, flags);
+        munmap(mem, (size_t)st.st_size);
+        return rc;
+    }
+
     size_t M = n_cohorts * (T - 1);
     int P_dim = (est == 0) ? 1 : (int)(K + 1);
     size_t N_pad = (N + 1) & ~1ULL;
+    size_t max_es_cap = 2 * T + 4;
 
     double *att_gt = (double *)calloc(M, sizeof(double));
     double *se_gt = (double *)calloc(M, sizeof(double));
@@ -203,12 +455,27 @@ int main(int argc, char **argv) {
     double *w_ipt = (double *)malloc(N * sizeof(double));
     uint8_t *G_ind = (uint8_t *)malloc(N);
     uint8_t *C_ind = (uint8_t *)malloc(N);
+    double *cohort_p = (double *)calloc(n_cohorts, sizeof(double));
+    double *if_simple = (double *)calloc(N, sizeof(double));
+    int64_t *es_vals = (int64_t *)malloc(max_es_cap * sizeof(int64_t));
+    double *att_es = (double *)calloc(max_es_cap, sizeof(double));
+    double *se_es = (double *)calloc(max_es_cap, sizeof(double));
+    double *psi_es = (double *)calloc(max_es_cap * N_pad, sizeof(double));
+    double *sup_t = (double *)malloc(((size_t)B_boot + 4) * sizeof(double));
+    if (!att_gt || !se_gt || !inf_gt || !cell_g || !cell_t || !dY || !m0 || !w_ipt ||
+        !G_ind || !C_ind || !cohort_p || !if_simple || !es_vals || !att_es || !se_es ||
+        !psi_es || !sup_t) {
+        munmap(mem, (size_t)st.st_size);
+        return 3;
+    }
+
+    double t0_ms = now_ms();
     double invN = 1.0 / (double)N;
 
-    double *cohort_p = (double *)calloc(n_cohorts, sizeof(double));
     for (size_t c = 0; c < n_cohorts; c++) {
         size_t cnt = 0;
         for (size_t i = 0; i < N; i++) if (g_unit[i] == cohort_vals[c]) cnt++;
+        if (cnt == 0) return 6;
         cohort_p[c] = (double)cnt * invN;
     }
 
@@ -217,8 +484,9 @@ int main(int argc, char **argv) {
         int64_t g = cohort_vals[c];
         double pG = cohort_p[c], inv_pG = 1.0 / pG;
         for (size_t i = 0; i < N; i++) G_ind[i] = (g_unit[i] == g) ? 1 : 0;
-        size_t g_base_ti = 0;
+        size_t g_base_ti = T;
         for (size_t ti = 0; ti < T; ti++) if (t_vals[ti] == g - 1) { g_base_ti = ti; break; }
+        if (g_base_ti == T) return 6;
         for (size_t ti = 1; ti < T; ti++) {
             int64_t tv = t_vals[ti];
             size_t bi = (tv >= g) ? g_base_ti : (ti - 1);
@@ -231,6 +499,7 @@ int main(int argc, char **argv) {
                 uint8_t is_c = notyet ? ((g_unit[i] == 0) || (g_unit[i] > cutoff)) : (g_unit[i] == 0);
                 C_ind[i] = is_c; nC += is_c;
             }
+            if (nC == 0) return 6;
             double pC = (double)nC * invN, inv_pC = 1.0 / pC;
             double *inf_m = inf_gt + cell_idx * N_pad;
             if (est == 0 || K == 0) {
@@ -269,8 +538,8 @@ int main(int argc, char **argv) {
                     M1[a] *= invN;
                     for (int b = 0; b < P_dim; b++) EXX[a * P_dim + b] = XtX[a * P_dim + b] * invN;
                 }
-                solve_linear(P_dim, XtX, Xty, beta);
-                invert_matrix(P_dim, EXX, EXX_inv);
+                if (solve_linear(P_dim, XtX, Xty, beta) != 0) return 6;
+                if (invert_matrix(P_dim, EXX, EXX_inv) != 0) return 6;
                 for (int a = 0; a < P_dim; a++) {
                     double s = 0.0;
                     for (int b = 0; b < P_dim; b++) s += EXX_inv[a * P_dim + b] * M1[b];
@@ -299,6 +568,7 @@ int main(int argc, char **argv) {
                 se_gt[cell_idx] = sqrt((ss * invN) * invN);
             } else {
                 double gamma[16] = {0};
+                double last_maxs = 0.0;
                 for (int iter = 0; iter < 50; iter++) {
                     double grad[16] = {0}, H[256] = {0}, step[16] = {0};
                     for (size_t i = 0; i < N; i++) {
@@ -319,14 +589,16 @@ int main(int argc, char **argv) {
                             }
                         }
                     }
-                    if (solve_linear(P_dim, H, grad, step) != 0) break;
+                    if (solve_linear(P_dim, H, grad, step) != 0) return 6;
                     double maxs = 0.0;
                     for (int a = 0; a < P_dim; a++) {
                         gamma[a] += step[a];
                         if (fabs(step[a]) > maxs) maxs = fabs(step[a]);
                     }
+                    last_maxs = maxs;
                     if (maxs < 1e-13) break;
                 }
+                if (last_maxs >= 1e-10) return 7;
                 double sum_wC = 0.0, XtWX[256] = {0}, XtWy[16] = {0}, beta[16] = {0};
                 for (size_t i = 0; i < N; i++) {
                     if (!C_ind[i]) { w_ipt[i] = 0.0; continue; }
@@ -343,7 +615,8 @@ int main(int argc, char **argv) {
                         for (int b = 0; b < P_dim; b++) XtWX[a * P_dim + b] += wi * xi[a] * xi[b];
                     }
                 }
-                solve_linear(P_dim, XtWX, XtWy, beta);
+                if (!(sum_wC > 0.0)) return 6;
+                if (solve_linear(P_dim, XtWX, XtWy, beta) != 0) return 6;
                 double inv_mean_wC = (double)N / sum_wC;
                 double mean_eta_t = 0.0, mean_eta_c = 0.0;
                 for (size_t i = 0; i < N; i++) {
@@ -371,9 +644,9 @@ int main(int argc, char **argv) {
 
     double S_pg_simple = 0.0;
     for (size_t m = 0; m < M; m++) if (cell_t[m] >= cell_g[m]) S_pg_simple += cohort_p[m / (T - 1)];
+    if (!(S_pg_simple > 0.0)) return 6;
     double att_simple = 0.0;
     for (size_t m = 0; m < M; m++) if (cell_t[m] >= cell_g[m]) att_simple += (cohort_p[m / (T - 1)] / S_pg_simple) * att_gt[m];
-    double *if_simple = (double *)calloc(N, sizeof(double));
     for (size_t m = 0; m < M; m++) {
         if (cell_t[m] < cell_g[m]) continue;
         size_t c = m / (T - 1);
@@ -386,7 +659,7 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < N; i++) ss_s += if_simple[i] * if_simple[i];
     double se_simple = sqrt((ss_s * invN) * invN);
 
-    int64_t es_vals[256]; size_t n_es = 0;
+    size_t n_es = 0;
     for (size_t m = 0; m < M; m++) {
         int64_t e = cell_t[m] - cell_g[m];
         int found = 0;
@@ -397,9 +670,6 @@ int main(int argc, char **argv) {
         for (size_t j = i + 1; j < n_es; j++)
             if (es_vals[j] < es_vals[i]) { int64_t tmp = es_vals[i]; es_vals[i] = es_vals[j]; es_vals[j] = tmp; }
 
-    double *att_es = (double *)calloc(n_es, sizeof(double));
-    double *se_es = (double *)calloc(n_es, sizeof(double));
-    double *psi_es = (double *)calloc(n_es * N_pad, sizeof(double));
     for (size_t j = 0; j < n_es; j++) {
         int64_t e = es_vals[j];
         double S_e = 0.0;
@@ -426,7 +696,6 @@ int main(int argc, char **argv) {
 
     double cband_crit = 0.0;
     if (B_boot > 0 && n_es > 0) {
-        double *sup_t = (double *)malloc(B_boot * sizeof(double));
         long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
         if (ncpu < 1) ncpu = 1;
         if (ncpu > 16) ncpu = 16;
@@ -448,7 +717,6 @@ int main(int argc, char **argv) {
         double pos = 0.95 * (double)(B_boot - 1);
         size_t lo = (size_t)floor(pos), hi = (lo + 1 < B_boot) ? (lo + 1) : lo;
         cband_crit = sup_t[lo] + (pos - (double)lo) * (sup_t[hi] - sup_t[lo]);
-        free(sup_t);
     }
 
     double elapsed_ms = now_ms() - t0_ms;
@@ -462,7 +730,8 @@ int main(int argc, char **argv) {
 
     free(att_gt); free(se_gt); free(inf_gt); free(cell_g); free(cell_t);
     free(dY); free(m0); free(w_ipt); free(G_ind); free(C_ind); free(cohort_p);
-    free(if_simple); free(att_es); free(se_es); free(psi_es);
+    free(if_simple); free(es_vals); free(att_es); free(se_es); free(psi_es);
+    free(sup_t);
     munmap(mem, (size_t)st.st_size);
     return 0;
 }

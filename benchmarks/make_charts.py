@@ -3,10 +3,11 @@
 Panel A: Callaway-Sant'Anna (2021) DRIMP dynamic event study on canonical `mpdta`
          (500 US counties x 5 years) with pointwise 95% CI, B=9,999 NEON simultaneous
          95% uniform confidence band, and side-by-side BJS (2024) imputation estimates.
-Panel B: Wall-clock latency on the 60,000-row real CEPII BACI x WTO Accession panel
-         (152 ATT(g,t) cells, 30 horizons, B=9,999 multiplier bootstrap), comparing
-         Raw ARM64+NEON (32.4 KiB, 1 core) vs clang -O3 (1 core & multi-core),
-         Python NumPy, and actual StataNow SE csdid v1.81.
+Panel B: Strictly same-machine, same-boundary (compute-only) latency on the rebuilt
+         60,000-row genuine CEPII BACI HS96 V202601 x WTO panel (3,000 distinct pairs,
+         152 ATT(g,t) cells, 30 horizons e=-11..+18, B=9,999 multiplier bootstrap) on
+         Apple M4 Mac mini: C NEON 4x4 MT, C NEON 4x4 1c, Raw ARM64+NEON 4x4 (32.4 KiB),
+         C 1x4 Scalar-Tiled, and live StataNow SE csdid v1.81.
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ def main() -> None:
     bjs = _run_kv(sil, mpdta, "3")
 
     m5 = json.loads((REPO_ROOT / "benchmarks" / "results_apple_m5.json").read_text(encoding="utf-8"))
-    m4_path = REPO_ROOT / "benchmarks" / "results_stata_mm4.json"
+    m4_path = REPO_ROOT / "benchmarks" / "results_stata_apple_m4.json"
     m4 = json.loads(m4_path.read_text(encoding="utf-8")) if m4_path.is_file() else None
 
     es_e = np.array([int(cs[f"ES_E_{j}"]) for j in range(int(cs["N_ES"]))])
@@ -58,7 +59,7 @@ def main() -> None:
     )
 
     fig, (ax1, ax2) = plt.subplots(
-        1, 2, figsize=(13.6, 5.4), dpi=220, gridspec_kw={"width_ratios": [1.12, 1.0]}
+        1, 2, figsize=(14.0, 5.6), dpi=220, gridspec_kw={"width_ratios": [1.08, 1.05]}
     )
     fig.patch.set_facecolor("#FFFFFF")
 
@@ -66,7 +67,6 @@ def main() -> None:
     ax1.axhline(0.0, color="#64748B", linewidth=1.0, linestyle="--", zorder=1)
     ax1.axvline(-0.5, color="#94A3B8", linewidth=1.0, linestyle=":", zorder=1)
 
-    # Simultaneous 95% uniform confidence band (NEON B=9,999)
     ax1.fill_between(
         es_e,
         es_att - cband * es_se,
@@ -76,7 +76,6 @@ def main() -> None:
         label=f"CS21 95% Uniform Band (c = {cband:.2f}, B=9,999)",
         zorder=2,
     )
-    # Pointwise 95% analytic CI
     ax1.errorbar(
         es_e,
         es_att,
@@ -91,7 +90,6 @@ def main() -> None:
         label="CS21 DRIMP ATT(e) ± 1.96 SE (never-treated)",
         zorder=4,
     )
-    # BJS 2024 Imputation DiD post-treatment overlay (slight x-offset for clarity)
     ax1.errorbar(
         bjs_e + 0.14,
         bjs_att,
@@ -108,20 +106,20 @@ def main() -> None:
 
     ax1.set_title(
         "A. Canonical mpdta Dynamic Event Study (500 US Counties × 5 Years)",
-        fontsize=11.5,
+        fontsize=11.3,
         fontweight="bold",
         color="#0F172A",
         pad=10,
     )
-    ax1.set_xlabel("Event Time e = Year − First Min-Wage Increase", fontsize=10, color="#1E293B")
-    ax1.set_ylabel("Log Teen Employment Effect (ATT)", fontsize=10, color="#1E293B")
+    ax1.set_xlabel("Event Time e = Year − First Min-Wage Increase", fontsize=9.8, color="#1E293B")
+    ax1.set_ylabel("Log Teen Employment Effect (ATT)", fontsize=9.8, color="#1E293B")
     ax1.set_xticks(es_e)
     ax1.set_ylim(-0.26, 0.10)
-    ax1.legend(loc="lower left", fontsize=8.2, frameon=True, facecolor="#FFFFFF", edgecolor="#CBD5E1")
+    ax1.legend(loc="lower left", fontsize=8.1, frameon=True, facecolor="#FFFFFF", edgecolor="#CBD5E1")
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
 
-    # ---- Panel B: 60k Real BACI x WTO Panel Latency (152 cells, 30 horizons, B=9,999) ----
+    # ---- Panel B: Same-Machine, Same-Boundary (Compute-Only) 60k Latency ----
     labels: list[str] = []
     values: list[float] = []
     colors: list[str] = []
@@ -129,66 +127,83 @@ def main() -> None:
 
     if m4 is not None and "baci_wto_60k_drimp_b9999" in m4:
         b4 = m4["baci_wto_60k_drimp_b9999"]
-        b5 = m5["baci_wto_60k_drimp_b9999"]
+        cmt = b4["c_neon_mt"]["compute_ms"]
+        csimd = b4["c_neon_4x4"]["compute_ms"]
         sil_m4 = b4["silicon_arm64"]["compute_ms"]
-        sil_m4_e2e = b4["silicon_arm64"]["e2e_ms"]
-        c1_m4 = b4["c_o3_1core"]["compute_ms"]
-        cmt_m4 = b4["c_o3_mt"]["compute_ms"]
+        c1x4 = b4["c_o3_1x4"]["compute_ms"]
         st_comp = b4["stata_csdid"]["compute_ms"]
-        st_e2e = b4["stata_csdid"]["e2e_ms"]
-        py_e2e = b5["python_numpy"]["e2e_ms"]
+
+        b5 = m5["baci_wto_60k_drimp_b9999"]
+        py_comp = b5["python_numpy"]["compute_ms"]
+        py_rss = b5["python_numpy"]["rss_mib"]
 
         labels = [
-            "C -O3 Multi-Core\n(pthread, M4)",
-            "Raw ARM64+NEON 4×4\n(32.4 KiB, 1 core, M4)",
-            "Python NumPy/BLAS\n(e2e, M5)",
-            "C -O3 Single-Core\n(clang native, M4)",
-            "StataNow SE csdid\n(compute-only, M4)",
-            "StataNow SE csdid\n(full batch, M4)",
+            "C -O3 NEON 4×4\nMulti-Core (pthread)",
+            "C -O3 NEON 4×4\nSingle-Core (matched)",
+            "Raw ARM64+NEON 4×4\n(32.4 KiB, 1 core)",
+            "C -O3 1×4 Scalar-Tiled\n(1 core)",
+            "StataNow SE csdid v1.81\n(compute-only)",
         ]
-        values = [cmt_m4, sil_m4, py_e2e, c1_m4, st_comp, st_e2e]
-        colors = ["#475569", "#0F766E", "#64748B", "#94A3B8", "#C2410C", "#9A3412"]
+        values = [cmt, csimd, sil_m4, c1x4, st_comp]
+        colors = ["#334155", "#1D4ED8", "#0F766E", "#94A3B8", "#C2410C"]
         notes = [
-            f"{cmt_m4:.1f} ms ({sil_m4 / cmt_m4:.2f}× faster than 1c)",
-            f"{sil_m4:.1f} ms  ({c1_m4 / sil_m4:.2f}× vs C1 · {st_comp / sil_m4:.0f}× vs Stata)",
-            f"{py_e2e:.1f} ms (345 MiB RAM)",
-            f"{c1_m4:.1f} ms ({c1_m4 / sil_m4:.2f}× slower)",
-            f"{st_comp / 1000.0:.2f} s ({st_comp / sil_m4:.0f}× vs compute)",
-            f"{st_e2e / 1000.0:.2f} s ({st_e2e / sil_m4_e2e:.0f}× vs e2e)",
+            f"{cmt:.1f} ms ({sil_m4 / cmt:.2f}× faster than ARM64 1-core)",
+            f"{csimd:.1f} ms ({sil_m4 / csimd:.2f}× vs ARM64 1-core)",
+            f"{sil_m4:.1f} ms ({c1x4 / sil_m4:.2f}× vs C 1×4 · {st_comp / sil_m4:.0f}× vs Stata)",
+            f"{c1x4:.1f} ms ({c1x4 / sil_m4:.2f}× slower than ARM64 1-core)",
+            f"{st_comp / 1000.0:.2f} s ({st_comp / sil_m4:.0f}× slower than ARM64 1-core)",
         ]
+        title_b = "B. 60,000-Row Genuine BACI×WTO (Apple M4, Compute-Only, B=9,999)"
+        footnote = (
+            "All Panel B bars measured compute-only on the exact same Apple M4 Mac mini "
+            "(rotating-order interleaved). Separately on Apple M5, Python NumPy/Accelerate "
+            f"compute is {py_comp:.1f} ms ({py_rss:.0f} MiB RAM) vs "
+            f"{b5['silicon_arm64']['compute_ms']:.1f} ms "
+            f"({b5['silicon_arm64']['rss_mib']:.1f} MiB RAM) for Raw ARM64."
+        )
     else:
         b5 = m5["baci_wto_60k_drimp_b9999"]
+        cmt = b5["c_neon_mt"]["compute_ms"]
+        csimd = b5["c_neon_4x4"]["compute_ms"]
         sil_m5 = b5["silicon_arm64"]["compute_ms"]
-        c1_m5 = b5["c_o3_1core"]["compute_ms"]
-        cmt_m5 = b5["c_o3_mt"]["compute_ms"]
-        py_e2e = b5["python_numpy"]["e2e_ms"]
+        py_comp = b5["python_numpy"]["compute_ms"]
+        py_rss = b5["python_numpy"]["rss_mib"]
+        c1x4 = b5["c_o3_1x4"]["compute_ms"]
+
         labels = [
-            "C -O3 Multi-Core (M5)",
-            "Raw ARM64+NEON 4×4 (32.4 KiB)",
-            "Python NumPy/BLAS (e2e)",
-            "C -O3 Single-Core (M5)",
+            "C -O3 NEON 4×4\nMulti-Core (pthread)",
+            "C -O3 NEON 4×4\nSingle-Core (matched)",
+            "Raw ARM64+NEON 4×4\n(32.4 KiB, 1 core)",
+            "Python NumPy/Accelerate\n(compute-only)",
+            "C -O3 1×4 Scalar-Tiled\n(1 core)",
         ]
-        values = [cmt_m5, sil_m5, py_e2e, c1_m5]
-        colors = ["#475569", "#0F766E", "#64748B", "#94A3B8"]
-        notes = [f"{v:.1f} ms" for v in values]
+        values = [cmt, csimd, sil_m5, py_comp, c1x4]
+        colors = ["#334155", "#1D4ED8", "#0F766E", "#64748B", "#94A3B8"]
+        notes = [
+            f"{cmt:.1f} ms ({sil_m5 / cmt:.2f}× faster than ARM64 1-core)",
+            f"{csimd:.1f} ms ({sil_m5 / csimd:.2f}× vs ARM64 1-core)",
+            f"{sil_m5:.1f} ms ({c1x4 / sil_m5:.2f}× vs C 1×4)",
+            f"{py_comp:.1f} ms ({py_rss:.0f} MiB RAM)",
+            f"{c1x4:.1f} ms ({c1x4 / sil_m5:.2f}× slower than ARM64 1-core)",
+        ]
+        title_b = "B. 60,000-Row Genuine BACI×WTO (Apple M5, Compute-Only, B=9,999)"
+        footnote = "All Panel B bars measured compute-only on Apple M5 (rotating-order interleaved trials)."
 
     y_pos = np.arange(len(labels))
-    bars = ax2.barh(y_pos, values, color=colors, height=0.62, edgecolor="#1E293B", linewidth=0.5, zorder=3)
+    bars = ax2.barh(y_pos, values, color=colors, height=0.60, edgecolor="#1E293B", linewidth=0.5, zorder=3)
     ax2.set_xscale("log")
     ax2.set_yticks(y_pos)
-    ax2.set_yticklabels(labels, fontsize=8.8, color="#1E293B")
+    ax2.set_yticklabels(labels, fontsize=8.6, color="#1E293B")
     ax2.invert_yaxis()
-    ax2.set_xlabel("Latency (milliseconds, log scale — lower is better)", fontsize=10, color="#1E293B")
-    ax2.set_title(
-        "B. 60,000-Row BACI×WTO Panel (152 Cells, B=9,999 Bootstrap)",
-        fontsize=11.5,
-        fontweight="bold",
-        color="#0F172A",
-        pad=10,
+    ax2.set_xlabel(
+        "Compute-Only Latency (milliseconds, log scale — lower is better)",
+        fontsize=9.8,
+        color="#1E293B",
     )
+    ax2.set_title(title_b, fontsize=11.0, fontweight="bold", color="#0F172A", pad=10)
     max_v = max(values)
-    ax2.set_xlim(min(values) * 0.55, max_v * 18.0)
-    for bar, note in zip(bars, notes):
+    ax2.set_xlim(min(values) * 0.55, max_v * 35.0)
+    for bar, note, lbl in zip(bars, notes, labels):
         w = bar.get_width()
         ax2.text(
             w * 1.18,
@@ -196,13 +211,14 @@ def main() -> None:
             note,
             va="center",
             ha="left",
-            fontsize=8.2,
-            fontweight="bold" if "32.4 KiB" in note or "× vs Stata" in note else "normal",
+            fontsize=8.1,
+            fontweight="bold" if "Raw ARM64" in lbl else "normal",
             color="#0F172A",
         )
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)
 
+    fig.text(0.5, -0.02, footnote, ha="center", va="top", fontsize=7.8, color="#475569")
     fig.tight_layout(pad=1.6)
     out = REPO_ROOT / "assets" / "benchmark_stagdid.png"
     fig.savefig(out, dpi=220, bbox_inches="tight")
