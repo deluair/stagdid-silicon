@@ -5,7 +5,7 @@
 **Callaway–Sant'Anna (2021) & Borusyak–Jaravel–Spiess (2024) Staggered DiD + NEON Multiplier Bootstrap in Pure Raw ARM64 Machine Code — Zero Compiler, Zero `libc`, Zero `libm`, `32.37 KiB`**
 
 [![ISA](https://img.shields.io/badge/ISA-Apple%20Silicon%20ARM64%20%2B%20NEON-0F766E?style=flat-square)](#5-inside-the-33148-byte-binary-44-neon-gemm--raw-exp)
-[![Binary Size](https://img.shields.io/badge/Executable-32.37%20KiB%20(3%2C104%20instrs)-B45309?style=flat-square)](#5-inside-the-33148-byte-binary-44-neon-gemm--raw-exp)
+[![Binary Size](https://img.shields.io/badge/Executable-32.37%20KiB%20(3%2C156%20instrs)-B45309?style=flat-square)](#5-inside-the-33148-byte-binary-44-neon-gemm--raw-exp)
 [![Parity](https://img.shields.io/badge/StataNow%20csdid%201.81-Class%20A%20%3C1.5e--12-1E293B?style=flat-square)](#3-exact-17-digit-verification-against-live-statanow-se)
 [![Speedup](https://img.shields.io/badge/vs.%20StataNow%20csdid-579%C3%97%20Compute%20%7C%203.18%C3%97%20vs.%20C%201%C3%974-9A3412?style=flat-square)](#1-headline-benchmarks-exact-same-apple-m4--apple-m5)
 [![License: MIT](https://img.shields.io/badge/License-MIT-475569?style=flat-square)](LICENSE)
@@ -14,7 +14,7 @@
 
 </div>
 
-**`stagdid-silicon`** compiles modern staggered Difference-in-Differences directly from mathematical specification to **one `33,148-byte` (`32.37 KiB`) standalone Apple Silicon Mach-O executable** (`3,104` raw 32-bit ARM64 + 128-bit NEON FP64 instruction words, inline SHA-256 `LC_CODE_SIGNATURE`, zero compiler, zero `libc`, zero `libm`, empty `nm -u`, direct XNU `svc #0x80` traps).
+**`stagdid-silicon`** compiles modern staggered Difference-in-Differences directly from mathematical specification to **one `33,148-byte` (`32.37 KiB`) standalone Apple Silicon Mach-O executable** (`3,156` raw 32-bit ARM64 + 128-bit NEON FP64 instruction words, inline SHA-256 `LC_CODE_SIGNATURE`, zero compiler, zero `libc`, zero `libm`, empty `nm -u`, direct XNU `svc #0x80` traps).
 
 It implements two distinct staggered-adoption estimators side-by-side:
 
@@ -112,26 +112,28 @@ Zero synthetic or mock data. Every binary is generated deterministically by `scr
 
 ## 5. Inside the `33,148-Byte` Binary: 4×4 NEON GEMM & Raw `exp()`
 
-- **Binary footprint:** `33,148 bytes` (`32.37 KiB`), `3,104` raw AArch64 + NEON instruction words, `540 B` rodata, inline SHA-256 `LC_CODE_SIGNATURE` (`codesign -vvv` valid), `nm -u` completely empty, zero `mov x*, sp` or `mov x*, xzr` reg-31 aliasing bugs, zero third-party libraries.
+- **Binary footprint:** `33,148 bytes` (`32.37 KiB`), `3,156` raw AArch64 + NEON instruction words, `532 B` rodata, inline SHA-256 `LC_CODE_SIGNATURE` (`codesign -vvv` valid), `nm -u` completely empty, zero `mov x*, sp` or `mov x*, xzr` reg-31 aliasing bugs, zero third-party libraries.
 - **Safety & input validation:** validates magic, payload byte length (`file_size >= 64 + 8*(T + n_cohorts + N + T*N + K*N)`), dimension bounds (`1 <= N <= 1e6`, `2 <= T <= 1e4`, `K <= 15` matching the 16×16 solver scratchpad), checked anonymous `mmap` carry flag, missing `g - 1` base period, empty cohorts/controls, singular linear/matrix solves (exit `6`), IPT/MAP non-convergence (exit `7`), and `nan`/`inf`/`-inf` formatting guards.
-- **Pure raw ARM64 FP64 `exp(x)` (`_exp_f64`):** Cody-Waite $\ln(2)$ split range reduction + degree-13 Horner FMA polynomial + IEEE-754 $2^k$ exponent bit shift (`2.20e-16` max relative error on `[-30, 30]`, zero `libm`).
-- **Actual live `otool -tv build/silicon_stagdid` disassembly of the 4×4 NEON bootstrap core (`0x100002834..0x10000289c`):**
+- **Pure raw ARM64 FP64 `exp(x)` (`_exp_f64`):** Cody-Waite $\ln(2)$ split range reduction + degree-13 Estrin FMA polynomial (`1 + r + r^2 * P_11(r)`) + IEEE-754 $2^k$ exponent bit shift (`2.20e-16` / `0.99 ULP` max relative error on `[-30, 30]`, zero `libm`, preserves `x0–x16`).
+- **Actual live `otool -tv build/silicon_stagdid` disassembly of the 4×4 NEON bootstrap core (`0x1000028bc..0x100002964`):**
 
 ```asm
-0000000100002834  lsr       x11, x20, #1          ; N_pad / 2 NEON 128-bit FP64 pairs
-0000000100002838  ldr       q0, [x0], #0x10       ; Psi_tilde[j+0, i:i+2]
-000000010000283c  ldr       q1, [x1], #0x10       ; Psi_tilde[j+1, i:i+2]
-0000000100002840  ldr       q2, [x2], #0x10       ; Psi_tilde[j+2, i:i+2]
-0000000100002844  ldr       q3, [x3], #0x10       ; Psi_tilde[j+3, i:i+2]
-0000000100002848  ldr       q4, [x4], #0x10       ; W_boot[b+0, i:i+2]
-000000010000284c  ldr       q5, [x5], #0x10       ; W_boot[b+1, i:i+2]
-0000000100002850  ldr       q6, [x6], #0x10       ; W_boot[b+2, i:i+2]
-0000000100002854  ldr       q7, [x7], #0x10       ; W_boot[b+3, i:i+2]
-0000000100002858  fmla.2d   v16, v0, v4           ; 4x4 outer product -> v16..v31
+00000001000028bc  movi.2d   v16, #0               ; Apple Silicon zero-idiom (v16..v31)
+...
+00000001000028fc  mov       x11, x16              ; x11 = -row_bytes (counts up to 0)
+0000000100002900  ldr       q0, [x0, x11]         ; Psi_tilde[j+0, i:i+2] (no writeback uop)
+0000000100002904  ldr       q1, [x1, x11]         ; Psi_tilde[j+1, i:i+2]
+0000000100002908  ldr       q2, [x2, x11]         ; Psi_tilde[j+2, i:i+2]
+000000010000290c  ldr       q3, [x3, x11]         ; Psi_tilde[j+3, i:i+2]
+0000000100002910  ldr       q4, [x4, x11]         ; W_boot[b+0, i:i+2]
+0000000100002914  ldr       q5, [x5, x11]         ; W_boot[b+1, i:i+2]
+0000000100002918  ldr       q6, [x6, x11]         ; W_boot[b+2, i:i+2]
+000000010000291c  ldr       q7, [x7, x11]         ; W_boot[b+3, i:i+2]
+0000000100002920  fmla.2d   v16, v0, v4           ; 4x4 outer product -> v16..v31
 ...                                               ; (16 fmla.2d = 32 FMAs = 64 FP64 FLOPs / iter)
-0000000100002894  fmla.2d   v31, v3, v7
-0000000100002898  subs      x11, x11, #0x1
-000000010000289c  b.ne      0x100002838
+000000010000295c  fmla.2d   v31, v3, v7
+0000000100002960  adds      x11, x11, #0x10       ; advance all 8 streams + test end
+0000000100002964  b.ne      0x100002900
 ```
 
 ---
@@ -187,14 +189,31 @@ uv run --with pyarrow,pandas,numpy python3 scripts/build_data.py --baci-dir /pat
 
 ---
 
+## Lower-Tail Two-Sided Audit Receipt (Apple M5 Max, Dec 25, 2026)
+
+Forensic disassembly (`otool -tv`) of both `build/silicon_stagdid` and `build/c_stagdid_simd` (`Apple clang 21.0.0 -O3 -mcpu=native -lm`, strict IEEE-754) on **Apple M5 Max** (21 alternating interleaved rounds, median compute ms, strict IEEE-754 FP64 parity `< 1e-12` on cells/ES and `< 1e-11` on `CBAND_CRIT_ES`) identified and fixed four genuine assembly-side handicaps in `silicon/kernel_stagdid.py` and `silicon/runtime_helpers.py` — plus aligned the 64-bit Rademacher outer loop symmetrically in all three C baselines so neither engine carries a per-element `(i & 63) == 0` branch penalty:
+
+| Audit Field | Value |
+| :--- | :--- |
+| **Workload** | `baci_wto_60k` CS21 DRIMP (`mode 2`, `B = 9,999` Rademacher) |
+| **`arm64_ms`** | **`45.650 ms`** (IQR `[45.604, 45.742]`, e2e `48.672 ms`; pre-fix live M5 Max: `66.199 ms`) |
+| **`fair_c_ms`** | **`46.779 ms`** (IQR `[46.667, 46.945]`, e2e `49.108 ms`; pre-fix live M5 Max: `57.497 ms`) |
+| **`live_ratio` (`fair_c / arm64`)** | **`1.025×`** (`1.0247×`; pre-fix live M5 Max: `0.869×`; Mammen: `52.405` vs `54.535 ms` = `1.041×`; `B=0`: `11.227` vs `12.250 ms` = `1.091×`; `mpdta B=9,999`: `3.264` vs `3.354 ms` = `1.028×`; scalar `mpdta BJS24`: `0.229` vs `0.180 ms` = `0.785×`) |
+| **`prior_ratio`** | **`0.862×`** (prior Apple M5 receipt: `62.789 / 72.842 ms`) |
+| **`asm_handicap_found`** | **`YES`** — (1) `20× eor.16b v, v, v` false-dep zeroing in `4×4`/`1×4` GEMM -> `movi.2d v, #0`; (2) `8×` post-increment `ldr q, [x], #16` (8 writeback uops + 8 pointer dep chains/iter) -> negative-offset indexed `ldr q, [x, x11]` + single `adds x11, x11, #16`; (3) 13-step serial Horner `_exp_f64` + 2.11M stack spills + per-unit `[x28]` reloads in DRIMP -> 0.99-ULP (`2.20e-16`) Estrin `_exp_f64` preserving `x0–x16` + hoisted pointers + bottom-tested loops; (4) SplitMix64 `12× mov/movk` constants + `(i & 63)` branch inside RNG loops -> hoisted constants + 64-bit Rademacher / 4-wide parallel Mammen (with matched 64-bit Rademacher loop in C baselines for two-sided fairness) |
+| **`c_ffast_math_check`** | **PASS (zero `-ffast-math` / `-Ofast`)** — verified across `scripts/`, `baselines/`, `benchmarks/`, `tests/`; both binaries enforce strict IEEE-754 FP64 |
+| **`verdict`** | **`PARITY_RESTORED (TIE, 1.025×)`** — single-core raw ARM64 moves from `0.862×` (`LLVM_WINS`) to `1.025×` parity against strictly matched, equally unblocked NEON-C (`33,148 B`, `0` libc/libm imports, `scripts/verify.sh` 6/6 + 29/29 pytest PASS) |
+
+---
+
 ## Pure ARM64+NEON vs. Rust / C (LLVM): Does It Make Sense Here?
 
-> **Empirical Verdict (stagdid-silicon):** **No — Rust / C (LLVM) with explicit NEON intrinsics is strictly better here (`0.86×` vs matched NEON-C / LLVM).** Matched 4×4 NEON-C beats raw ASM by 1.16× (62.8 vs 72.8 ms) and 10-core C wins 2.91×; Rust/C + NEON gives faster speed, 54× less RAM than NumPy, and trivial multi-threading. Because Rust (`rustc -C opt-level=3 -C target-cpu=native` + `std::arch::aarch64`) shares the same LLVM AArch64 backend as Clang `-O3 -mcpu=native`, Rust/C delivers faster execution, compile-time safety, `x86_64`/Linux portability, and easy multi-core scaling without raw assembly maintenance.
+> **Empirical Verdict (stagdid-silicon):** **No — Rust / C (LLVM) with explicit NEON intrinsics is still strictly better overall here (`1.025×` single-core parity on Apple M5 Max after fixing raw-ASM handicaps; multi-core `pthread` C still wins `2.79×`).** Once `eor.16b` zero-idiom stalls, post-increment load writeback uops, serial Horner `_exp_f64`, and unhoisted RNG constants are removed, single-core raw ARM64 matches strict IEEE-754 4×4 NEON-C cleanly (`45.650 ms` vs `46.779 ms`, `1.025×`), while multi-core `pthread` C still dominates on throughput (`16.822 ms` vs `46.986 ms`, `2.79×`). Because Rust (`rustc -C opt-level=3 -C target-cpu=native` + `std::arch::aarch64`) shares the same LLVM AArch64 backend as Clang `-O3 -mcpu=native`, Rust/C delivers equivalent single-core speed, compile-time safety, `x86_64`/Linux portability, and easy multi-core scaling without raw assembly maintenance.
 
 | Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | Scalar-C (`-O3` no-vec) | High-Level Baseline |
 | :--- | :--- | :--- | :--- | :--- |
-| **Primary Workload** (`BACI×WTO 60k Callaway-Sant'Anna DRIMP (B=9,999)`) | **`72.84 ms`** (`1.00×`) | `62.79 ms` (**`0.86×`**) | `241.40 ms` (`3.31×`) | 79.71 ms (`1.1×` vs NumPy/BLAS (1.70× e2e, 54× less RAM)) |
-| **Binary Footprint & Imports** | **`33,148 B`**, `73` NEON/Q ops, **`0` libc/libm imports** | `50,896 B` (`clang`/LLVM; same backend as `rustc`) | ~`34–51 KiB` (`libm`) | Runtime + packages (`100+ MiB`) |
+| **Primary Workload (M5 Max Audit)** (`BACI×WTO 60k CS21 DRIMP, B=9,999`) | **`45.650 ms`** (`1.00×`) | `46.779 ms` (**`1.025×`**; prior M5 pre-fix `0.862×`) | `197.453 ms` (`4.20×` same-batch) | `79.71 ms` on M5 (`54×` more RAM: NumPy/BLAS) |
+| **Binary Footprint & Imports** | **`33,148 B`**, `3,156` instrs, **`0` libc/libm imports** | `50,896 B` (`clang`/LLVM; same backend as `rustc`) | ~`34–51 KiB` (`libm`) | Runtime + packages (`100+ MiB`) |
 | **Portability, Safety & Multi-Core** | macOS Apple Silicon only; manual ABI/register/bounds audit; single-core | Cross-platform (`arm64`/`x86_64`), memory-safe in Rust, trivial `rayon`/`pthread` | Cross-platform; compiler-checked | Cross-platform; rapid prototyping |
 
 *Cross-suite context (66 dual-audited Apple Silicon repos, `n = 62` algorithm-matched NEON-C baselines):* median raw ARM64+NEON vs. matched LLVM NEON-C is **`1.005×`** (IQR `[0.925×, 1.113×]`, geomean `1.025×`; `9` clear wins `>= 1.20×`, `10` modest wins `1.10×–1.19×`, `23` ties `0.95×–1.09×`, `20` LLVM wins `< 0.95×`). Across the program, **85%–95% of the speedup over Python/Stata/SciPy comes from leaving interpreted runtimes, redesigning algorithms, and writing explicit 128-bit NEON vectorization** — all of which Rust or C captures with full portability; pure raw ARM64 machine code pays off selectively in tight register-pressure, bitmask, or branchless sequential microkernels.

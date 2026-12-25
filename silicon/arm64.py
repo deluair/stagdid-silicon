@@ -221,6 +221,12 @@ class Arm64Asm:
     def and_reg(self, rd: int, rn: int, rm: int) -> None:
         self.emit(0x8A000000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
 
+    def tst_bit(self, rn: int, bit: int) -> None:
+        """TST Xn, #(1 << bit) (ANDS XZR, Xn, #(1 << bit))."""
+        assert 0 <= bit < 64
+        immr = (-bit) & 63
+        self.emit(0xF240001F | (immr << 16) | (_check_reg(rn) << 5))
+
     def orr_reg(self, rd: int, rn: int, rm: int, shift_lsl: int = 0) -> None:
         assert 0 <= shift_lsl < 64
         w = 0xAA000000 | (_check_reg(rm) << 16) | (shift_lsl << 10) | (_check_reg(rn) << 5) | _check_reg(rd)
@@ -439,6 +445,10 @@ class Arm64Asm:
         """LDR Qt, [Xn], #simm9 (post-increment 128-bit NEON load)."""
         assert -256 <= simm9 <= 255
         self.emit(0x3CC00400 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(qt))
+
+    def ldr_q_reg(self, qt: int, rn: int, rm: int) -> None:
+        """LDR Qt, [Xn, Xm] (register-offset 128-bit NEON load, no writeback uop)."""
+        self.emit(0x3CE06800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(qt))
 
     def str_q_post(self, qt: int, rn: int, simm9: int) -> None:
         """STR Qt, [Xn], #simm9 (post-increment 128-bit NEON store)."""
@@ -758,6 +768,10 @@ class Arm64Asm:
         abc = (imm8 >> 5) & 0x7
         defgh = imm8 & 0x1F
         self.emit(0x4F00E400 | (abc << 16) | (defgh << 5) | _check_reg(vd))
+
+    def movi_2d_zero(self, vd: int) -> None:
+        """MOVI Vd.2D, #0 (Apple Silicon zero-idiom breaking register dependency chains)."""
+        self.emit(0x6F00E400 | _check_reg(vd))
 
     def dup_v8h_gp(self, vd: int, rn: int) -> None:
         """DUP Vd.8H, Wn (broadcast 16-bit GP value across 8 int16 lanes)."""

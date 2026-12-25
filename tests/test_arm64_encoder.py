@@ -43,6 +43,7 @@ def _build_isa_sample(out_path: pathlib.Path) -> dict:
     asm.udiv(13, 11, 4)
     asm.sdiv(14, 12, 5)
     asm.and_reg(15, 13, 14)
+    asm.tst_bit(15, 2)
     asm.orr_reg(19, 13, 14)
     asm.eor_reg(20, 19, 15, shift_lsl=3)
     asm.eor_reg_lsr(20, 20, 20, 30)
@@ -93,9 +94,10 @@ def _build_isa_sample(out_path: pathlib.Path) -> dict:
 
     # NEON 128-bit FP64 SIMD
     asm.ldr_q_post(0, 19, 16)
+    asm.ldr_q_reg(1, 19, 20)
     asm.str_q_post(0, 19, 16)
     asm.ldr_q_lit(2, "c_vec")
-    asm.eor_v16b(3, 3, 3)
+    asm.movi_2d_zero(3)
     asm.fmla_2d(3, 0, 2)
     asm.faddp_d(10, 3)
 
@@ -144,6 +146,9 @@ def test_arm64_encoder_disassembles_cleanly(tmp_path: pathlib.Path) -> None:
         "cntvct": r"^mrs\tx9, CNTVCT_EL0",
         "cntfrq": r"^mrs\tx10, CNTFRQ_EL0",
         "fcsel": r"^fcsel\td9, d7, d8, gt",
+        "tst_bit": r"^tst\tx15, #0x4",
+        "ldr_q_reg": r"^ldr\tq1, \[x19, x20\]",
+        "movi_2d_zero": r"^movi\.2d\tv3, #0000000000000000",
         "fmla_2d": r"^fmla\.2d\tv3, v0, v2",
         "faddp_d": r"^faddp\.2d\td10, v3",
         "svc_0x80": r"^svc\t#0x80$",

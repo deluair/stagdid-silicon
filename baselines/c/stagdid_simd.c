@@ -707,10 +707,18 @@ int main(int argc, char **argv) {
             for (uint64_t k = 0; k < chunk; k++) {
                 double *wk = W + k * N_pad;
                 if (boot_type == 0) {
-                    uint64_t bits = 0;
-                    for (size_t i = 0; i < N; i++) {
-                        if ((i & 63) == 0) bits = splitmix64(&rng);
-                        wk[i] = ((bits >> (i & 63)) & 1ULL) ? 1.0 : -1.0;
+                    size_t i = 0;
+                    for (; i + 64 <= N; i += 64) {
+                        uint64_t bits = splitmix64(&rng);
+                        for (size_t b64 = 0; b64 < 64; b64++) {
+                            wk[i + b64] = ((bits >> b64) & 1ULL) ? 1.0 : -1.0;
+                        }
+                    }
+                    if (i < N) {
+                        uint64_t bits = splitmix64(&rng);
+                        for (size_t b64 = 0; i < N; i++, b64++) {
+                            wk[i] = ((bits >> b64) & 1ULL) ? 1.0 : -1.0;
+                        }
                     }
                 } else {
                     for (size_t i = 0; i < N; i++) {

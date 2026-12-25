@@ -558,17 +558,21 @@ def _emit_invert_matrix_subroutine(asm: Arm64Asm) -> None:
     asm.ret()
 
 
-def _emit_splitmix64_inline(asm: Arm64Asm, state_reg: int, out_reg: int, tmp_reg: int) -> None:
-    """Inline 64-bit SplitMix64 step updating state_reg and writing output to out_reg."""
-    asm.mov_imm64(tmp_reg, 0x9E3779B97F4A7C15)
-    asm.add(state_reg, state_reg, tmp_reg)
+def _emit_splitmix64_fast(
+    asm: Arm64Asm,
+    state_reg: int,
+    out_reg: int,
+    c_inc: int,
+    c_mul1: int,
+    c_mul2: int,
+) -> None:
+    """Inline 64-bit SplitMix64 step using hoisted constants (7 instrs vs 19)."""
+    asm.add(state_reg, state_reg, c_inc)
     asm.mov(out_reg, state_reg)
     asm.eor_reg_lsr(out_reg, out_reg, out_reg, 30)
-    asm.mov_imm64(tmp_reg, 0xBF58476D1CE4E5B9)
-    asm.mul(out_reg, out_reg, tmp_reg)
+    asm.mul(out_reg, out_reg, c_mul1)
     asm.eor_reg_lsr(out_reg, out_reg, out_reg, 27)
-    asm.mov_imm64(tmp_reg, 0x94D049BB133111EB)
-    asm.mul(out_reg, out_reg, tmp_reg)
+    asm.mul(out_reg, out_reg, c_mul2)
     asm.eor_reg_lsr(out_reg, out_reg, out_reg, 31)
 
 
@@ -1996,134 +2000,147 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     asm.label("_est_drimp")
     _ld(asm, 24, S_PDIM)
     _mat_addr(asm, 0, M_GAMMA)
-    _zero_bytes(asm, 0, 16, "dr_g0")
+    _zero_dyn_qwords(asm, 0, 24, "dr_g0")
+
+    # Hoist loop-invariant pointers and constants across all NR iterations
+    _ld(asm, 10, S_GIND)
+    _ld(asm, 14, S_CIND)
+    _ld(asm, 16, S_X)
+    _mat_addr(asm, 15, M_XI)
+    _mat_addr(asm, 8, M_GAMMA)
+    _mat_addr(asm, 7, M_GRAD)
+    _mat_addr(asm, 6, M_H)
+    asm.ldr_d_lit(15, "c_one")  # d15 = 1.0 (preserved across _exp_f64)
+    asm.str_d(15, 15, 0)  # xi[0] = 1.0 (constant across all units & iters)
 
     # Newton-Raphson IPT loop (up to 50 iterations)
     asm.movz(23, 50)
     asm.label("_dr_nr_iter")
-    _mat_addr(asm, 0, M_GRAD)
-    _zero_bytes(asm, 0, 16, "dr_grad")
-    _mat_addr(asm, 0, M_H)
-    _zero_bytes(asm, 0, 256, "dr_h")
+    # Zero only P_dim grad entries and P_dim*P_dim H entries (uses x14/x15/x17 -> save/restore or inline)
+    asm.mov(0, 7)
+    asm.mov(1, 24)
+    asm.movz(2, 0)
+    asm.label("_dr_zgrad")
+    asm.str(2, 0, 0)
+    asm.add_imm(0, 0, 8)
+    asm.subs_imm(1, 1, 1)
+    asm.b_cond("ne", "_dr_zgrad")
 
+    asm.mov(0, 6)
+    asm.mul(1, 24, 24)
+    asm.label("_dr_zh")
+    asm.str(2, 0, 0)
+    asm.add_imm(0, 0, 8)
+    asm.subs_imm(1, 1, 1)
+    asm.b_cond("ne", "_dr_zh")
+
+    asm.ldr_d(14, 8, 0)  # d14 = gamma[0] (hoisted for this NR iter)
     asm.movz(9, 0)  # i = 0
     asm.label("_dr_nr_i")
-    asm.cmp(9, 19)
-    asm.b_cond("ge", "_dr_nr_solve")
-    _ld(asm, 10, S_GIND)
-    _ld(asm, 14, S_CIND)
     asm.ldrb_reg(11, 10, 9)
     asm.ldrb_reg(12, 14, 9)
     asm.orr_reg(13, 11, 12)
     asm.cbz(13, "_dr_nr_in")
 
-    # Build xi[0..P-1] & eta = xi . gamma
-    _mat_addr(asm, 15, M_XI)
-    _mat_addr(asm, 6, M_GAMMA)
-    _ld(asm, 16, S_X)
-    asm.ldr_d_lit(0, "c_one")
-    asm.str_d(0, 15, 0)
-    asm.ldr_d(0, 6, 0)  # d0 = eta = gamma[0]
+    # Build xi[1..P-1] & eta = gamma[0] + sum_{k=1}^{P-1} x_{k,i} * gamma[k]
+    asm.fmov_d(0, 14)  # d0 = eta = gamma[0]
     asm.movz(4, 1)
+    asm.mov(2, 9)  # x2 = (a - 1) * N + i, starts at i
     asm.label("_dr_xi")
-    asm.cmp(4, 24)
-    asm.b_cond("ge", "_dr_xi_done")
-    asm.sub_imm(2, 4, 1)
-    asm.mul(2, 2, 19)
-    asm.add(2, 2, 9)
     asm.ldr_d_reg_lsl3(1, 16, 2)
     asm.str_d_reg_lsl3(1, 15, 4)
-    asm.ldr_d_reg_lsl3(2, 6, 4)
+    asm.ldr_d_reg_lsl3(2, 8, 4)
     asm.fmadd_d(0, 1, 2, 0)
+    asm.add(2, 2, 19)
     asm.add_imm(4, 4, 1)
-    asm.b("_dr_xi")
-    asm.label("_dr_xi_done")
+    asm.cmp(4, 24)
+    asm.b_cond("lt", "_dr_xi")
 
     asm.cbz(11, "_dr_nr_ctrl")
     # Treated: grad[a] += xi[a]
-    _mat_addr(asm, 7, M_GRAD)
     asm.movz(4, 0)
     asm.label("_dr_ga")
-    asm.cmp(4, 24)
-    asm.b_cond("ge", "_dr_nr_in")
     asm.ldr_d_reg_lsl3(1, 15, 4)
     asm.ldr_d_reg_lsl3(2, 7, 4)
     asm.fadd_d(2, 2, 1)
     asm.str_d_reg_lsl3(2, 7, 4)
     asm.add_imm(4, 4, 1)
-    asm.b("_dr_ga")
+    asm.cmp(4, 24)
+    asm.b_cond("lt", "_dr_ga")
+    asm.b("_dr_nr_in")
 
     # Control: ee = exp(eta); grad -= ee*xi; H += ee*xi*xi'
+    # _exp_f64 preserves x0-x16 and d8-d15 (only clobbers x17, d0-d7) -> ZERO stack spills!
     asm.label("_dr_nr_ctrl")
-    # Save i (x9) on stack across _exp_f64 (which clobbers x9, d0-d3)
-    asm.stp_pre(9, 15, SP, -16)
     asm.bl("_exp_f64")
-    asm.ldp_post(9, 15, SP, 16)
     asm.fmov_d(4, 0)  # d4 = ee
-    _mat_addr(asm, 7, M_GRAD)
-    _mat_addr(asm, 6, M_H)
     asm.movz(4, 0)
+    asm.movz(3, 0)  # x3 = a * P_dim
     asm.label("_dr_ha")
-    asm.cmp(4, 24)
-    asm.b_cond("ge", "_dr_nr_in")
     asm.ldr_d_reg_lsl3(0, 15, 4)
     asm.fmul_d(5, 4, 0)  # d5 = ee * xi[a]
     asm.ldr_d_reg_lsl3(1, 7, 4)
     asm.fsub_d(1, 1, 5)
     asm.str_d_reg_lsl3(1, 7, 4)
-    asm.mul(3, 4, 24)
     asm.movz(5, 0)
     asm.label("_dr_hb")
-    asm.cmp(5, 24)
-    asm.b_cond("ge", "_dr_ha_n")
     asm.ldr_d_reg_lsl3(1, 15, 5)
     asm.add(2, 3, 5)
     asm.ldr_d_reg_lsl3(2, 6, 2)
     asm.fmadd_d(2, 5, 1, 2)
     asm.str_d_reg_lsl3(2, 6, 2)
     asm.add_imm(5, 5, 1)
-    asm.b("_dr_hb")
-    asm.label("_dr_ha_n")
+    asm.cmp(5, 24)
+    asm.b_cond("lt", "_dr_hb")
+    asm.add(3, 3, 24)
     asm.add_imm(4, 4, 1)
-    asm.b("_dr_ha")
+    asm.cmp(4, 24)
+    asm.b_cond("lt", "_dr_ha")
 
     asm.label("_dr_nr_in")
     asm.add_imm(9, 9, 1)
-    asm.b("_dr_nr_i")
+    asm.cmp(9, 19)
+    asm.b_cond("lt", "_dr_nr_i")
 
-    asm.label("_dr_nr_solve")
     asm.mov(0, 24)
-    _mat_addr(asm, 1, M_H)
-    _mat_addr(asm, 2, M_GRAD)
+    asm.mov(1, 6)  # M_H
+    asm.mov(2, 7)  # M_GRAD
     _mat_addr(asm, 3, M_STEP)
     asm.bl("_solve_linear")
     asm.cbz(0, "_dr_nr_sl_ok")
     emit_exit(asm, 6)
     asm.label("_dr_nr_sl_ok")
 
-    # gamma += step; check max |step| < 1e-13
-    _mat_addr(asm, 6, M_GAMMA)
-    _mat_addr(asm, 7, M_STEP)
+    # gamma += step; check max |step| < 1e-13 (reload hoisted ptrs after _solve_linear)
+    _mat_addr(asm, 8, M_GAMMA)
+    _mat_addr(asm, 3, M_STEP)
     asm.ldr_d_lit(5, "c_zero")
     asm.movz(4, 0)
     asm.label("_dr_upd")
-    asm.cmp(4, 24)
-    asm.b_cond("ge", "_dr_upd_chk")
-    asm.ldr_d_reg_lsl3(0, 6, 4)
-    asm.ldr_d_reg_lsl3(1, 7, 4)
+    asm.ldr_d_reg_lsl3(0, 8, 4)
+    asm.ldr_d_reg_lsl3(1, 3, 4)
     asm.fadd_d(0, 0, 1)
-    asm.str_d_reg_lsl3(0, 6, 4)
+    asm.str_d_reg_lsl3(0, 8, 4)
     asm.fabs_d(1, 1)
     asm.fcmp_d(1, 5)
     asm.fcsel_d(5, 1, 5, "gt")
     asm.add_imm(4, 4, 1)
-    asm.b("_dr_upd")
-    asm.label("_dr_upd_chk")
+    asm.cmp(4, 24)
+    asm.b_cond("lt", "_dr_upd")
     asm.ldr_d_lit(1, "c_tol13")
     asm.fcmp_d(5, 1)
     asm.b_cond("lt", "_dr_nr_done")
     asm.subs_imm(23, 23, 1)
-    asm.b_cond("ne", "_dr_nr_iter")
+    asm.b_cond("eq", "_dr_nr_exhausted")
+    # Restore hoisted pointers before next NR iter (_solve_linear clobbers x0-x14)
+    _ld(asm, 10, S_GIND)
+    _ld(asm, 14, S_CIND)
+    _ld(asm, 16, S_X)
+    _mat_addr(asm, 15, M_XI)
+    _mat_addr(asm, 7, M_GRAD)
+    _mat_addr(asm, 6, M_H)
+    asm.b("_dr_nr_iter")
+    asm.label("_dr_nr_exhausted")
     # Exhausted 50 IPT Newton iterations without converging: exit code 7
     asm.ldr_d_lit(1, "c_tol10")
     asm.fcmp_d(5, 1)
@@ -2132,85 +2149,74 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     asm.label("_dr_nr_done")
 
     # WLS on controls using w_ipt[i] = exp(X_i . gamma)
-    _mat_addr(asm, 0, M_A)
-    _zero_bytes(asm, 0, 256, "dr_xtwx")
-    _mat_addr(asm, 0, M_B)
-    _zero_bytes(asm, 0, 16, "dr_xtwy")
+    _mat_addr(asm, 6, M_A)
+    asm.mul(1, 24, 24)
+    _zero_dyn_qwords(asm, 6, 1, "dr_xtwx")
+    _mat_addr(asm, 7, M_B)
+    _zero_dyn_qwords(asm, 7, 24, "dr_xtwy")
+
+    # Hoist all WLS loop pointers (preserved across _exp_f64 which only clobbers x17, d0-d7)
+    _ld(asm, 14, S_CIND)
+    _ld(asm, 13, S_WIPT)
+    _ld(asm, 16, S_X)
+    _ld(asm, 11, S_DY)
+    _mat_addr(asm, 15, M_XI)
+    _mat_addr(asm, 8, M_GAMMA)
+    asm.ldr_d(14, 8, 0)  # d14 = gamma[0]
     asm.ldr_d_lit(13, "c_zero")  # d13 = sum_wC
+    asm.ldr_d_lit(15, "c_zero")  # d15 = 0.0
     asm.movz(9, 0)
     asm.label("_dr_wls_i")
-    asm.cmp(9, 19)
-    asm.b_cond("ge", "_dr_wls_solve")
-    _ld(asm, 14, S_CIND)
     asm.ldrb_reg(12, 14, 9)
-    _ld(asm, 13, S_WIPT)
     asm.cbnz(12, "_dr_wls_c")
-    asm.ldr_d_lit(0, "c_zero")
-    asm.str_d_reg_lsl3(0, 13, 9)
+    asm.str_d_reg_lsl3(15, 13, 9)
     asm.b("_dr_wls_in")
     asm.label("_dr_wls_c")
-    _mat_addr(asm, 15, M_XI)
-    _mat_addr(asm, 6, M_GAMMA)
-    _ld(asm, 16, S_X)
-    asm.ldr_d_lit(0, "c_one")
-    asm.str_d(0, 15, 0)
-    asm.ldr_d(0, 6, 0)
+    asm.fmov_d(0, 14)  # eta = gamma[0]
     asm.movz(4, 1)
+    asm.mov(2, 9)
     asm.label("_dr_wxi")
-    asm.cmp(4, 24)
-    asm.b_cond("ge", "_dr_wxi_d")
-    asm.sub_imm(2, 4, 1)
-    asm.mul(2, 2, 19)
-    asm.add(2, 2, 9)
     asm.ldr_d_reg_lsl3(1, 16, 2)
     asm.str_d_reg_lsl3(1, 15, 4)
-    asm.ldr_d_reg_lsl3(2, 6, 4)
+    asm.ldr_d_reg_lsl3(2, 8, 4)
     asm.fmadd_d(0, 1, 2, 0)
+    asm.add(2, 2, 19)
     asm.add_imm(4, 4, 1)
-    asm.b("_dr_wxi")
-    asm.label("_dr_wxi_d")
-    asm.stp_pre(9, 13, SP, -16)
-    asm.stp_pre(15, 16, SP, -16)
+    asm.cmp(4, 24)
+    asm.b_cond("lt", "_dr_wxi")
     asm.bl("_exp_f64")
-    asm.ldp_post(15, 16, SP, 16)
-    asm.ldp_post(9, 13, SP, 16)
     asm.str_d_reg_lsl3(0, 13, 9)  # w_ipt[i] = wi
     asm.fadd_d(13, 13, 0)  # sum_wC += wi
     asm.fmov_d(4, 0)  # d4 = wi
-    _ld(asm, 17, S_DY)
-    asm.ldr_d_reg_lsl3(5, 17, 9)  # d5 = dY[i]
+    asm.ldr_d_reg_lsl3(5, 11, 9)  # d5 = dY[i]
     asm.fmul_d(5, 5, 4)  # d5 = wi * dY[i]
-    _mat_addr(asm, 6, M_A)
-    _mat_addr(asm, 7, M_B)
     asm.movz(4, 0)
+    asm.movz(3, 0)
     asm.label("_dr_wa")
-    asm.cmp(4, 24)
-    asm.b_cond("ge", "_dr_wls_in")
     asm.ldr_d_reg_lsl3(0, 15, 4)
     asm.ldr_d_reg_lsl3(1, 7, 4)
     asm.fmadd_d(1, 0, 5, 1)
     asm.str_d_reg_lsl3(1, 7, 4)
     asm.fmul_d(6, 4, 0)  # wi * xi[a]
-    asm.mul(3, 4, 24)
     asm.movz(5, 0)
     asm.label("_dr_wb")
-    asm.cmp(5, 24)
-    asm.b_cond("ge", "_dr_wa_n")
     asm.ldr_d_reg_lsl3(1, 15, 5)
     asm.add(2, 3, 5)
     asm.ldr_d_reg_lsl3(2, 6, 2)
     asm.fmadd_d(2, 6, 1, 2)
     asm.str_d_reg_lsl3(2, 6, 2)
     asm.add_imm(5, 5, 1)
-    asm.b("_dr_wb")
-    asm.label("_dr_wa_n")
+    asm.cmp(5, 24)
+    asm.b_cond("lt", "_dr_wb")
+    asm.add(3, 3, 24)
     asm.add_imm(4, 4, 1)
-    asm.b("_dr_wa")
+    asm.cmp(4, 24)
+    asm.b_cond("lt", "_dr_wa")
     asm.label("_dr_wls_in")
     asm.add_imm(9, 9, 1)
-    asm.b("_dr_wls_i")
+    asm.cmp(9, 19)
+    asm.b_cond("lt", "_dr_wls_i")
 
-    asm.label("_dr_wls_solve")
     asm.fcmp_d_zero(13)
     asm.b_cond("gt", "_dr_wc_ok")
     emit_exit(asm, 6)
@@ -2236,26 +2242,22 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     _ld(asm, 10, S_GIND)
     _ld(asm, 14, S_CIND)
     _ld(asm, 15, S_WIPT)
+    asm.ldr_d(3, 6, 0)  # d3 = beta[0] hoisted!
     asm.ldr_d_lit(14, "c_zero")
     asm.ldr_d_lit(15, "c_zero")
     asm.movz(9, 0)
     asm.label("_dr_m0_i")
-    asm.cmp(9, 19)
-    asm.b_cond("ge", "_dr_m0_done")
-    asm.ldr_d(0, 6, 0)
+    asm.fmov_d(0, 3)
     asm.movz(4, 1)
+    asm.mov(2, 9)
     asm.label("_dr_m0_k")
-    asm.cmp(4, 24)
-    asm.b_cond("ge", "_dr_m0_st")
-    asm.sub_imm(2, 4, 1)
-    asm.mul(2, 2, 19)
-    asm.add(2, 2, 9)
     asm.ldr_d_reg_lsl3(1, 16, 2)
     asm.ldr_d_reg_lsl3(2, 6, 4)
     asm.fmadd_d(0, 1, 2, 0)
+    asm.add(2, 2, 19)
     asm.add_imm(4, 4, 1)
-    asm.b("_dr_m0_k")
-    asm.label("_dr_m0_st")
+    asm.cmp(4, 24)
+    asm.b_cond("lt", "_dr_m0_k")
     asm.str_d_reg_lsl3(0, 7, 9)
     asm.ldr_d_reg_lsl3(1, 17, 9)
     asm.fsub_d(1, 1, 0)  # res
@@ -2270,8 +2272,8 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     asm.fmadd_d(15, 2, 1, 15)
     asm.label("_dr_m0_in")
     asm.add_imm(9, 9, 1)
-    asm.b("_dr_m0_i")
-    asm.label("_dr_m0_done")
+    asm.cmp(9, 19)
+    asm.b_cond("lt", "_dr_m0_i")
 
     asm.fmul_d(14, 14, 8)  # mean_eta_t
     asm.fmul_d(15, 15, 8)  # mean_eta_c
@@ -2280,16 +2282,15 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     _ld(asm, 11, S_ATT_GT)
     asm.str_d_reg_lsl3(0, 11, 13)
 
-    # Influence function + SE
-    asm.ldr_d_lit(6, "c_zero")  # ss
+    # Influence function + SE (hoist c_zero in d7, bottom-tested loop)
+    asm.ldr_d_lit(7, "c_zero")
+    asm.fmov_d(6, 7)  # ss = 0.0
     asm.movz(9, 0)
     asm.label("_dr_if_i")
-    asm.cmp(9, 19)
-    asm.b_cond("ge", "_dr_if_done")
     asm.ldr_d_reg_lsl3(0, 17, 9)
     asm.ldr_d_reg_lsl3(1, 7, 9)
     asm.fsub_d(4, 0, 1)  # res
-    asm.ldr_d_lit(3, "c_zero")  # v
+    asm.fmov_d(3, 7)  # v = 0.0
     asm.ldrb_reg(11, 10, 9)
     asm.cbz(11, "_dr_if_c")
     asm.fsub_d(0, 4, 14)
@@ -2305,8 +2306,8 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     asm.str_d_reg_lsl3(3, 22, 9)
     asm.fmadd_d(6, 3, 3, 6)
     asm.add_imm(9, 9, 1)
-    asm.b("_dr_if_i")
-    asm.label("_dr_if_done")
+    asm.cmp(9, 19)
+    asm.b_cond("lt", "_dr_if_i")
     asm.fmul_d(6, 6, 8)
     asm.fmul_d(6, 6, 8)
     asm.fsqrt_d(6, 6)
@@ -2387,23 +2388,22 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     asm.fdiv_d(2, 2, 9)  # d2 = dm = (att_gt[m] - att_simple) / S_pg
     asm.mul(13, 9, 16)
     asm.add(13, 15, 13, shift_lsl=3)  # inf_m
+    asm.ldr_d_lit(7, "c_zero")
+    asm.ldr_d_lit(6, "c_one")
     asm.movz(14, 0)
     asm.label("_simp_i")
-    asm.cmp(14, 19)
-    asm.b_cond("ge", "_simp_m_n")
     asm.ldr_d_reg_lsl3(3, 13, 14)  # inf_m[i]
     asm.ldr_d_reg_lsl3(4, 27, 14)  # if_simple[i]
     asm.fmadd_d(4, 1, 3, 4)
     asm.ldr_reg_lsl3(6, 7, 14)
-    asm.ldr_d_lit(5, "c_zero")
-    asm.ldr_d_lit(6, "c_one")
     asm.cmp(6, 10)
-    asm.fcsel_d(5, 6, 5, "eq")
+    asm.fcsel_d(5, 6, 7, "eq")
     asm.fsub_d(5, 5, 0)
     asm.fmadd_d(4, 2, 5, 4)
     asm.str_d_reg_lsl3(4, 27, 14)
     asm.add_imm(14, 14, 1)
-    asm.b("_simp_i")
+    asm.cmp(14, 19)
+    asm.b_cond("lt", "_simp_i")
     asm.label("_simp_m_n")
     asm.add_imm(9, 9, 1)
     asm.b("_simp_m")
@@ -2535,23 +2535,22 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     asm.fdiv_d(2, 2, 9)  # dm
     asm.mul(13, 9, 16)
     asm.add(13, 15, 13, shift_lsl=3)  # inf_m
+    asm.ldr_d_lit(7, "c_zero")
+    asm.ldr_d_lit(6, "c_one")
     asm.movz(14, 0)
     asm.label("_es_i")
-    asm.cmp(14, 19)
-    asm.b_cond("ge", "_es_m_n")
     asm.ldr_d_reg_lsl3(3, 13, 14)
     asm.ldr_d_reg_lsl3(4, 3, 14)
     asm.fmadd_d(4, 1, 3, 4)
     asm.ldr_reg_lsl3(4, 7, 14)
-    asm.ldr_d_lit(5, "c_zero")
-    asm.ldr_d_lit(6, "c_one")
     asm.cmp(4, 10)
-    asm.fcsel_d(5, 6, 5, "eq")
+    asm.fcsel_d(5, 6, 7, "eq")
     asm.fsub_d(5, 5, 0)
     asm.fmadd_d(4, 2, 5, 4)
     asm.str_d_reg_lsl3(4, 3, 14)
     asm.add_imm(14, 14, 1)
-    asm.b("_es_i")
+    asm.cmp(14, 19)
+    asm.b_cond("lt", "_es_i")
     asm.label("_es_m_n")
     asm.add_imm(9, 9, 1)
     asm.b("_es_m")
@@ -2625,7 +2624,10 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     asm.cmp(13, 14)
     asm.csel(13, 14, 13, "gt")
 
-    # Fill WBUF[k][0..N-1] for k = 0..chunk-1
+    # Fill WBUF[k][0..N-1] for k = 0..chunk-1 with hoisted SplitMix64 constants
+    asm.mov_imm64(0, 0x9E3779B97F4A7C15)  # x0 = C_INC
+    asm.mov_imm64(1, 0xBF58476D1CE4E5B9)  # x1 = C_MUL1
+    asm.mov_imm64(2, 0x94D049BB133111EB)  # x2 = C_MUL2
     asm.movz(9, 0)  # k
     asm.label("_bt_fill_k")
     asm.cmp(9, 13)
@@ -2634,42 +2636,122 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
     asm.add(10, 24, 10, shift_lsl=3)  # wk ptr
 
     asm.cbnz(27, "_bt_mammen")
-    # Rademacher: 64 draws per SplitMix64 call
+    # Rademacher: 64 draws per SplitMix64 call, 4-wide bit unpack + stp d, d (bottom-tested)
     asm.ldr_d_lit(0, "c_one")
     asm.ldr_d_lit(1, "c_neg_one")
-    asm.movz(11, 0)  # i = 0
-    asm.label("_bt_rad_i")
-    asm.cmp(11, 19)
-    asm.b_cond("ge", "_bt_fill_kn")
-    asm.movz(14, 63)
-    asm.and_reg(15, 11, 14)
-    asm.cbnz(15, "_bt_rad_bit")
-    _emit_splitmix64_inline(asm, 23, 16, 17)  # x16 = bits
-    asm.label("_bt_rad_bit")
-    asm.movz(14, 1)
-    asm.and_reg(15, 16, 14)
-    asm.lsr_imm(16, 16, 1)
-    asm.cmp_imm(15, 0)
+    asm.mov(11, 19)  # rem = N
+    asm.label("_bt_rad64")
+    asm.cmp_imm(11, 64)
+    asm.b_cond("lt", "_bt_rad_tail")
+    _emit_splitmix64_fast(asm, 23, 16, 0, 1, 2)  # x16 = 64 random bits
+    asm.movz(15, 16)  # 16 * 4 = 64 elements
+    asm.label("_bt_rad64_in")
+    asm.tst_bit(16, 0)
     asm.fcsel_d(2, 0, 1, "ne")
-    asm.str_d_reg_lsl3(2, 10, 11)
-    asm.add_imm(11, 11, 1)
-    asm.b("_bt_rad_i")
+    asm.tst_bit(16, 1)
+    asm.fcsel_d(3, 0, 1, "ne")
+    asm.tst_bit(16, 2)
+    asm.fcsel_d(4, 0, 1, "ne")
+    asm.tst_bit(16, 3)
+    asm.fcsel_d(5, 0, 1, "ne")
+    asm.lsr_imm(16, 16, 4)
+    asm.stp_d_post(2, 3, 10, 16)
+    asm.stp_d_post(4, 5, 10, 16)
+    asm.subs_imm(15, 15, 1)
+    asm.b_cond("ne", "_bt_rad64_in")
+    asm.sub_imm(11, 11, 64)
+    asm.b("_bt_rad64")
 
-    # Mammen two-point weights
+    asm.label("_bt_rad_tail")
+    asm.cbz(11, "_bt_fill_kn")
+    _emit_splitmix64_fast(asm, 23, 16, 0, 1, 2)
+    asm.label("_bt_rad_t4")
+    asm.cmp_imm(11, 4)
+    asm.b_cond("lt", "_bt_rad_t1")
+    asm.tst_bit(16, 0)
+    asm.fcsel_d(2, 0, 1, "ne")
+    asm.tst_bit(16, 1)
+    asm.fcsel_d(3, 0, 1, "ne")
+    asm.tst_bit(16, 2)
+    asm.fcsel_d(4, 0, 1, "ne")
+    asm.tst_bit(16, 3)
+    asm.fcsel_d(5, 0, 1, "ne")
+    asm.lsr_imm(16, 16, 4)
+    asm.stp_d_post(2, 3, 10, 16)
+    asm.stp_d_post(4, 5, 10, 16)
+    asm.sub_imm(11, 11, 4)
+    asm.b("_bt_rad_t4")
+    asm.label("_bt_rad_t1")
+    asm.cbz(11, "_bt_fill_kn")
+    asm.label("_bt_rad_t1_loop")
+    asm.tst_bit(16, 0)
+    asm.fcsel_d(2, 0, 1, "ne")
+    asm.lsr_imm(16, 16, 1)
+    asm.str_d_post(2, 10, 8)
+    asm.subs_imm(11, 11, 1)
+    asm.b_cond("ne", "_bt_rad_t1_loop")
+    asm.b("_bt_fill_kn")
+
+    # Mammen two-point weights: 4-wide parallel SplitMix64 (4 independent +4*C_INC lanes, bottom-tested)
     asm.label("_bt_mammen")
     asm.ldr_d_lit(0, "c_mammen_lo")
     asm.ldr_d_lit(1, "c_mammen_hi")
     asm.mov_imm64(14, MAMMEN_THRESH)
-    asm.movz(11, 0)
-    asm.label("_bt_mam_i")
-    asm.cmp(11, 19)
-    asm.b_cond("ge", "_bt_fill_kn")
-    _emit_splitmix64_inline(asm, 23, 16, 17)
+    asm.lsr_imm(15, 19, 2)  # x15 = N // 4 quads
+    asm.cbz(15, "_bt_mam1")
+    asm.lsl_imm(17, 0, 2)  # x17 = 4 * C_INC (mod 2^64)
+    asm.add(7, 23, 0)  # s0 = rng + 1*C_INC
+    asm.add(8, 7, 0)  # s1 = rng + 2*C_INC
+    asm.add(16, 8, 0)  # s2 = rng + 3*C_INC
+    asm.add(23, 16, 0)  # s3 = rng + 4*C_INC
+    asm.label("_bt_mam4_loop")
+    asm.eor_reg_lsr(3, 7, 7, 30)
+    asm.eor_reg_lsr(4, 8, 8, 30)
+    asm.eor_reg_lsr(5, 16, 16, 30)
+    asm.eor_reg_lsr(6, 23, 23, 30)
+    asm.add(7, 7, 17)
+    asm.add(8, 8, 17)
+    asm.add(16, 16, 17)
+    asm.add(23, 23, 17)
+    asm.mul(3, 3, 1)
+    asm.mul(4, 4, 1)
+    asm.mul(5, 5, 1)
+    asm.mul(6, 6, 1)
+    asm.eor_reg_lsr(3, 3, 3, 27)
+    asm.eor_reg_lsr(4, 4, 4, 27)
+    asm.eor_reg_lsr(5, 5, 5, 27)
+    asm.eor_reg_lsr(6, 6, 6, 27)
+    asm.mul(3, 3, 2)
+    asm.mul(4, 4, 2)
+    asm.mul(5, 5, 2)
+    asm.mul(6, 6, 2)
+    asm.eor_reg_lsr(3, 3, 3, 31)
+    asm.eor_reg_lsr(4, 4, 4, 31)
+    asm.eor_reg_lsr(5, 5, 5, 31)
+    asm.eor_reg_lsr(6, 6, 6, 31)
+    asm.cmp(3, 14)
+    asm.fcsel_d(2, 0, 1, "lo")
+    asm.cmp(4, 14)
+    asm.fcsel_d(3, 0, 1, "lo")
+    asm.cmp(5, 14)
+    asm.fcsel_d(4, 0, 1, "lo")
+    asm.cmp(6, 14)
+    asm.fcsel_d(5, 0, 1, "lo")
+    asm.stp_d_post(2, 3, 10, 16)
+    asm.stp_d_post(4, 5, 10, 16)
+    asm.subs_imm(15, 15, 1)
+    asm.b_cond("ne", "_bt_mam4_loop")
+    asm.sub(23, 23, 17)  # undo extra +4*C_INC step so x23 == rng0 + 4*quads*C_INC
+    asm.label("_bt_mam1")
+    asm.ubfx(11, 19, 0, 2)  # N % 4 tail
+    asm.cbz(11, "_bt_fill_kn")
+    asm.label("_bt_mam1_loop")
+    _emit_splitmix64_fast(asm, 23, 16, 0, 1, 2)
     asm.cmp(16, 14)
     asm.fcsel_d(2, 0, 1, "lo")
-    asm.str_d_reg_lsl3(2, 10, 11)
-    asm.add_imm(11, 11, 1)
-    asm.b("_bt_mam_i")
+    asm.str_d_post(2, 10, 8)
+    asm.subs_imm(11, 11, 1)
+    asm.b_cond("ne", "_bt_mam1_loop")
 
     asm.label("_bt_fill_kn")
     asm.add_imm(9, 9, 1)
@@ -2677,93 +2759,97 @@ def build_stagdid_binary(out_path: pathlib.Path) -> dict:
 
     # ---- 4x4 REGISTER-BLOCKED 128-BIT NEON FP64 GEMM (16 accumulators v16..v31) ----
     asm.label("_bt_gemm")
-    # d8, d9, d10, d11 = mx[0..3] initialized to 0.0
-    asm.ldr_d_lit(8, "c_zero")
-    asm.fmov_d(9, 8)
-    asm.fmov_d(10, 8)
-    asm.fmov_d(11, 8)
+    # d8, d9, d10, d11 = mx[0..3] initialized via Apple Silicon movi.2d zero-idiom
+    asm.movi_2d_zero(8)
+    asm.movi_2d_zero(9)
+    asm.movi_2d_zero(10)
+    asm.movi_2d_zero(11)
 
-    asm.lsl_imm(15, 20, 3)  # x15 = row_bytes = N_pad * 8
+    asm.lsl_imm(15, 20, 3)  # x15 = row_bytes = N_pad * 8 (always >= 16, multiple of 16)
+    asm.neg(16, 15)  # x16 = -row_bytes (negative byte offset counting up to 0)
+    # Precompute row-end pointers w0_end..w3_end in x4..x7 once across all j tiles
+    asm.add(4, 24, 15)  # w0_end
+    asm.add(5, 4, 15)  # w1_end
+    asm.add(6, 5, 15)  # w2_end
+    asm.add(7, 6, 15)  # w3_end
+
     asm.movz(9, 0)  # x9 = j (horizon index)
     asm.label("_bt_j4")
     asm.add_imm(10, 9, 4)
     asm.cmp(10, 21)
     asm.b_cond("gt", "_bt_j1")
 
-    # Pointers p0..p3 = Psi[j..j+3, 0], w0..w3 = W[0..3, 0]
+    # Row-end pointers p0_end..p3_end = Psi[j..j+3, N_pad]
     asm.mul(0, 9, 15)
-    asm.add(0, 25, 0)  # p0
-    asm.add(1, 0, 15)  # p1
-    asm.add(2, 1, 15)  # p2
-    asm.add(3, 2, 15)  # p3
-    asm.mov(4, 24)  # w0
-    asm.add(5, 4, 15)  # w1
-    asm.add(6, 5, 15)  # w2
-    asm.add(7, 6, 15)  # w3
+    asm.add(0, 25, 0)
+    asm.add(0, 0, 15)  # p0_end
+    asm.add(1, 0, 15)  # p1_end
+    asm.add(2, 1, 15)  # p2_end
+    asm.add(3, 2, 15)  # p3_end
 
-    # Zero 16 NEON accumulators v16..v31
+    # Zero 16 NEON accumulators v16..v31 via movi.2d #0 (breaks register dependency chains cleanly!)
     for vr in range(16, 32):
-        asm.eor_v16b(vr, vr, vr)
+        asm.movi_2d_zero(vr)
 
-    asm.lsr_imm(11, 20, 1)  # x11 = N_pad / 2 NEON pairs
+    asm.mov(11, 16)  # x11 = -row_bytes
     asm.label("_bt_inner4")
-    asm.ldr_q_post(0, 0, 16)
-    asm.ldr_q_post(1, 1, 16)
-    asm.ldr_q_post(2, 2, 16)
-    asm.ldr_q_post(3, 3, 16)
-    asm.ldr_q_post(4, 4, 16)
-    asm.ldr_q_post(5, 5, 16)
-    asm.ldr_q_post(6, 6, 16)
-    asm.ldr_q_post(7, 7, 16)
-    # 16 NEON 2xFP64 FMAs = 32 FMAs = 64 FLOPs per 8 vector loads!
+    asm.ldr_q_reg(0, 0, 11)
+    asm.ldr_q_reg(1, 1, 11)
+    asm.ldr_q_reg(2, 2, 11)
+    asm.ldr_q_reg(3, 3, 11)
+    asm.ldr_q_reg(4, 4, 11)
+    asm.ldr_q_reg(5, 5, 11)
+    asm.ldr_q_reg(6, 6, 11)
+    asm.ldr_q_reg(7, 7, 11)
+    # 16 NEON 2xFP64 FMAs = 32 FMAs = 64 FLOPs per 8 indexed vector loads (zero writeback uops!)
     for r_i in range(4):
         for c_i in range(4):
             asm.fmla_2d(16 + r_i * 4 + c_i, r_i, 4 + c_i)
-    asm.subs_imm(11, 11, 1)
+    asm.adds_imm(11, 11, 16)
     asm.b_cond("ne", "_bt_inner4")
 
-    # Horizontal sum + fabs + update mx[0..3] in d8..d11
+    # Parallel horizontal sum + fabs + update mx[0..3] in d8..d11 (independent d0..d3)
     for r_i in range(4):
         for c_i in range(4):
-            acc = 16 + r_i * 4 + c_i
+            asm.faddp_d(c_i, 16 + r_i * 4 + c_i)
+        for c_i in range(4):
+            asm.fabs_d(c_i, c_i)
+        for c_i in range(4):
             mx_reg = 8 + c_i
-            asm.faddp_d(0, acc)
-            asm.fabs_d(0, 0)
-            asm.fcmp_d(0, mx_reg)
-            asm.fcsel_d(mx_reg, 0, mx_reg, "gt")
+            asm.fcmp_d(c_i, mx_reg)
+            asm.fcsel_d(mx_reg, c_i, mx_reg, "gt")
 
     asm.add_imm(9, 9, 4)
     asm.b("_bt_j4")
 
-    # Tail horizons (n_es % 4) with 1x4 NEON
+    # Tail horizons (n_es % 4) with 1x4 NEON (w0_end..w3_end already in x4..x7!)
     asm.label("_bt_j1")
     asm.cmp(9, 21)
     asm.b_cond("ge", "_bt_store_mx")
     asm.mul(0, 9, 15)
-    asm.add(0, 25, 0)  # p0
-    asm.mov(4, 24)  # w0
-    asm.add(5, 4, 15)  # w1
-    asm.add(6, 5, 15)  # w2
-    asm.add(7, 6, 15)  # w3
+    asm.add(0, 25, 0)
+    asm.add(0, 0, 15)  # p0_end
     for vr in range(16, 20):
-        asm.eor_v16b(vr, vr, vr)
-    asm.lsr_imm(11, 20, 1)
+        asm.movi_2d_zero(vr)
+    asm.mov(11, 16)  # x11 = -row_bytes
     asm.label("_bt_inner1")
-    asm.ldr_q_post(0, 0, 16)
-    asm.ldr_q_post(4, 4, 16)
-    asm.ldr_q_post(5, 5, 16)
-    asm.ldr_q_post(6, 6, 16)
-    asm.ldr_q_post(7, 7, 16)
+    asm.ldr_q_reg(0, 0, 11)
+    asm.ldr_q_reg(4, 4, 11)
+    asm.ldr_q_reg(5, 5, 11)
+    asm.ldr_q_reg(6, 6, 11)
+    asm.ldr_q_reg(7, 7, 11)
     for c_i in range(4):
         asm.fmla_2d(16 + c_i, 0, 4 + c_i)
-    asm.subs_imm(11, 11, 1)
+    asm.adds_imm(11, 11, 16)
     asm.b_cond("ne", "_bt_inner1")
     for c_i in range(4):
+        asm.faddp_d(c_i, 16 + c_i)
+    for c_i in range(4):
+        asm.fabs_d(c_i, c_i)
+    for c_i in range(4):
         mx_reg = 8 + c_i
-        asm.faddp_d(0, 16 + c_i)
-        asm.fabs_d(0, 0)
-        asm.fcmp_d(0, mx_reg)
-        asm.fcsel_d(mx_reg, 0, mx_reg, "gt")
+        asm.fcmp_d(c_i, mx_reg)
+        asm.fcsel_d(mx_reg, c_i, mx_reg, "gt")
     asm.add_imm(9, 9, 1)
     asm.b("_bt_j1")
 
