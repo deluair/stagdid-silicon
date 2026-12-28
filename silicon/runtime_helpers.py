@@ -618,13 +618,11 @@ def emit_exp_f64_subroutine(asm: Arm64Asm, fn_label: str = "_exp_f64") -> None:
         asm.add_f64_const(f"{fn_label}_c{k}", 1.0 / math.factorial(k))
 
     asm.label(fn_label)
-    # Clamp d0 to [-30.0, 30.0]
+    # Clamp finite d0 to [-30.0, 30.0] using IEEE-754 FMAX/FMIN so NaN propagates cleanly
     asm.ldr_d_lit(1, f"{fn_label}_lo")
-    asm.fcmp_d(0, 1)
-    asm.fcsel_d(0, 0, 1, "ge")
+    asm.fmax_d(0, 0, 1)
     asm.ldr_d_lit(1, f"{fn_label}_hi")
-    asm.fcmp_d(0, 1)
-    asm.fcsel_d(0, 0, 1, "le")
+    asm.fmin_d(0, 0, 1)
 
     # k = round(d0 / ln2)
     asm.ldr_d_lit(1, f"{fn_label}_invln2")

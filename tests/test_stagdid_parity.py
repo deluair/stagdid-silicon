@@ -266,3 +266,84 @@ def test_input_bounds_and_numerical_failure_guards(
     )
     assert subprocess.run([str(binary), str(sing), "1", "0"]).returncode == 6
     assert subprocess.run([str(binary), str(sing), "2", "0"]).returncode == 6
+
+    # 6. P0-1: Non-unit-step gapped panel exceeding max_es = 2*T + 4 in BJS24 -> exit 5 (no OOB write)
+    bjs_gap = tmp_path / "bjs_gapped_max_es.bin"
+    _write_synthetic_c2sdid(
+        bjs_gap,
+        t_vals=np.array([2000, 2005, 2010, 2015, 2020]),  # T=5 -> max_es = 14
+        cohort_vals=np.array([2005]),
+        g_unit=np.array([0, 0, 2005, 2005]),  # max_e = 2020 - 2005 = 15 >= 14
+        Y_tn=np.arange(20, dtype=np.float64).reshape(5, 4),
+        X_kn=np.arange(4, dtype=np.float64).reshape(1, 4),
+    )
+    assert subprocess.run([str(binary), str(bjs_gap), "3", "0"]).returncode == 5
+
+    # 7. P0-1: CS21 panel with > max_es = 2*T + 4 unique horizons (t - g) -> exit 5 (no OOB write)
+    cs_gap = tmp_path / "cs_gapped_max_es.bin"
+    _write_synthetic_c2sdid(
+        cs_gap,
+        t_vals=np.array([0, 10, 100, 1000, 10000, 100000]),  # T=6 -> max_es = 16
+        cohort_vals=np.array([1, 11, 101, 1001, 10001]),  # 22 unique (t - g) values > 16
+        g_unit=np.array([0, 0, 1, 11, 101, 1001, 10001]),
+        Y_tn=np.arange(42, dtype=np.float64).reshape(6, 7),
+        X_kn=np.arange(7, dtype=np.float64).reshape(1, 7),
+    )
+    assert subprocess.run([str(binary), str(cs_gap), "0", "0"]).returncode == 5
+
+    # 8. P1-3: Non-finite (NaN / Inf) inputs in Y or X -> exit 6 (no silent NaN convergence)
+    nan_y = tmp_path / "nan_y.bin"
+    Y_nan = np.array([[1.0, 2.0, 3.0, 1.5, 2.5, 3.5], [1.2, float("nan"), 3.3, 2.0, 3.1, 4.2]])
+    X_ok = np.array([[0.1, 0.5, 1.2, 0.3, 0.8, 1.5]])
+    _write_synthetic_c2sdid(
+        nan_y,
+        t_vals=np.array([1, 2]),
+        cohort_vals=np.array([2]),
+        g_unit=np.array([0, 0, 0, 2, 2, 2]),
+        Y_tn=Y_nan,
+        X_kn=X_ok,
+    )
+    for mode in ("0", "1", "2", "3"):
+        assert subprocess.run([str(binary), str(nan_y), mode, "0"]).returncode == 6
+
+    nan_x = tmp_path / "nan_x.bin"
+    Y_ok = np.array([[1.0, 2.0, 3.0, 1.5, 2.5, 3.5], [1.2, 2.1, 3.3, 2.0, 3.1, 4.2]])
+    X_nan = np.array([[0.1, float("nan"), 1.2, 0.3, 0.8, 1.5]])
+    _write_synthetic_c2sdid(
+        nan_x,
+        t_vals=np.array([1, 2]),
+        cohort_vals=np.array([2]),
+        g_unit=np.array([0, 0, 0, 2, 2, 2]),
+        Y_tn=Y_ok,
+        X_kn=X_nan,
+    )
+    for mode in ("0", "1", "2", "3"):
+        assert subprocess.run([str(binary), str(nan_x), mode, "0"]).returncode == 6
+
+    inf_y = tmp_path / "inf_y.bin"
+    Y_inf = np.array([[1.0, 2.0, 3.0, 1.5, 2.5, 3.5], [1.2, float("inf"), 3.3, 2.0, 3.1, 4.2]])
+    _write_synthetic_c2sdid(
+        inf_y,
+        t_vals=np.array([1, 2]),
+        cohort_vals=np.array([2]),
+        g_unit=np.array([0, 0, 0, 2, 2, 2]),
+        Y_tn=Y_inf,
+        X_kn=X_ok,
+    )
+    for mode in ("0", "2", "3"):
+        assert subprocess.run([str(binary), str(inf_y), mode, "0"]).returncode == 6
+
+
+def test_python_reference_rejects_non_finite_inputs(tmp_path: pathlib.Path) -> None:
+    """Verify Python NumPy reference rejects NaN/Inf inputs consistently with native engines."""
+    nan_y = tmp_path / "py_nan_y.bin"
+    _write_synthetic_c2sdid(
+        nan_y,
+        t_vals=np.array([1, 2]),
+        cohort_vals=np.array([2]),
+        g_unit=np.array([0, 0, 0, 2, 2, 2]),
+        Y_tn=np.array([[1.0, 2.0, 3.0, 1.5, 2.5, 3.5], [1.2, float("nan"), 3.3, 2.0, 3.1, 4.2]]),
+        X_kn=np.array([[0.1, 0.5, 1.2, 0.3, 0.8, 1.5]]),
+    )
+    with pytest.raises(ValueError, match="Non-finite"):
+        solve_stagdid(load_c2sdid01(nan_y), flags_override=2, B_override=0)

@@ -688,6 +688,14 @@ class Arm64Asm:
     def fneg_d(self, dd: int, dn: int) -> None:
         self.emit(0x1E614000 | (_check_reg(dn) << 5) | _check_reg(dd))
 
+    def fmax_d(self, dd: int, dn: int, dm: int) -> None:
+        """FMAX Dd, Dn, Dm (IEEE-754 max; propagates NaN)."""
+        self.emit(0x1E604800 | (_check_reg(dm) << 16) | (_check_reg(dn) << 5) | _check_reg(dd))
+
+    def fmin_d(self, dd: int, dn: int, dm: int) -> None:
+        """FMIN Dd, Dn, Dm (IEEE-754 min; propagates NaN)."""
+        self.emit(0x1E605800 | (_check_reg(dm) << 16) | (_check_reg(dn) << 5) | _check_reg(dd))
+
     def fcmp_d(self, dn: int, dm: int) -> None:
         self.emit(0x1E602000 | (_check_reg(dm) << 16) | (_check_reg(dn) << 5))
 

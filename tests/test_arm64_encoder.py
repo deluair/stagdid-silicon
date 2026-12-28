@@ -89,6 +89,8 @@ def _build_isa_sample(out_path: pathlib.Path) -> dict:
     asm.fsqrt_d(6, 4)
     asm.fabs_d(7, 5)
     asm.fneg_d(8, 6)
+    asm.fmax_d(9, 7, 8)
+    asm.fmin_d(10, 7, 8)
     asm.fcmp_d(7, 8)
     asm.fcsel_d(9, 7, 8, "gt")
 
@@ -145,6 +147,8 @@ def test_arm64_encoder_disassembles_cleanly(tmp_path: pathlib.Path) -> None:
         "eor_lsr": r"^eor\tx20, x20, x20, lsr #30",
         "cntvct": r"^mrs\tx9, CNTVCT_EL0",
         "cntfrq": r"^mrs\tx10, CNTFRQ_EL0",
+        "fmax_d": r"^fmax\td9, d7, d8",
+        "fmin_d": r"^fmin\td10, d7, d8",
         "fcsel": r"^fcsel\td9, d7, d8, gt",
         "tst_bit": r"^tst\tx15, #0x4",
         "ldr_q_reg": r"^ldr\tq1, \[x19, x20\]",

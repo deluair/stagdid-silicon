@@ -110,7 +110,7 @@ def solve_bjs(d: dict, flags: int, t0: float) -> dict:
         last_diff = float(max(np.max(np.abs(alpha - old_a)), np.max(np.abs(lam - old_l))))
         if last_diff < 1e-14:
             break
-    if last_diff >= 1e-10:
+    if not (last_diff < 1e-10):
         raise ValueError(f"BJS24 MAP failed to converge (max_diff={last_diff:.3e})")
 
     tau = Y - (alpha[None, :] + lam[:, None])
@@ -141,7 +141,7 @@ def solve_bjs(d: dict, flags: int, t0: float) -> dict:
             w_last_diff = float(max(np.max(np.abs(a - oa)), np.max(np.abs(b - ob))))
             if w_last_diff < 1e-14:
                 break
-        if w_last_diff >= 1e-10:
+        if not (w_last_diff < 1e-10):
             raise ValueError(f"BJS24 weight MAP failed to converge (max_diff={w_last_diff:.3e})")
         v = np.where(unt, a[None, :] + b[:, None], w)
         sc = np.sum(v * eps, axis=0)
@@ -183,6 +183,8 @@ def solve_bjs(d: dict, flags: int, t0: float) -> dict:
 def solve_stagdid(d: dict, flags_override: int | None = None, B_override: int | None = None) -> dict:
     flags = d["flags"] if flags_override is None else flags_override
     B_boot = d["B_boot"] if B_override is None else B_override
+    if not (np.all(np.isfinite(d["Y"])) and np.all(np.isfinite(d["X"]))):
+        raise ValueError("Non-finite (NaN or Inf) entry in Y or X")
     t0 = time.perf_counter()
 
     est = flags & 3
@@ -257,7 +259,7 @@ def solve_stagdid(d: dict, flags_override: int | None = None, B_override: int | 
                     last_maxs = float(np.max(np.abs(step)))
                     if last_maxs < 1e-13:
                         break
-                if last_maxs >= 1e-10:
+                if not (last_maxs < 1e-10):
                     raise ValueError(f"DRIMP IPT failed to converge (max_step={last_maxs:.3e})")
                 w_ipt = np.exp(np.clip(X_design @ gamma, -30.0, 30.0))
                 wC_raw = C_ind * w_ipt

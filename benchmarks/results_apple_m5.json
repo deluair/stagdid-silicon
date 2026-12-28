@@ -4,89 +4,89 @@
   "protocol": "rotating-order interleaved trials (1 warmup + median of timed rounds)",
   "binary_bytes": {
     "silicon_stagdid": 33148,
-    "c_stagdid": 50888,
-    "c_stagdid_simd": 50896,
-    "c_stagdid_mt": 51040
+    "c_stagdid": 50920,
+    "c_stagdid_simd": 50928,
+    "c_stagdid_mt": 51072
   },
   "mpdta_drimp_b9999": {
     "silicon_arm64": {
-      "e2e_ms": 11.052,
-      "compute_ms": 6.478,
+      "e2e_ms": 6.776,
+      "compute_ms": 3.332,
       "rss_mib": 1.64
     },
     "c_neon_4x4": {
-      "e2e_ms": 9.705,
-      "compute_ms": 5.234,
+      "e2e_ms": 6.59,
+      "compute_ms": 3.375,
       "rss_mib": 1.67
     },
     "c_o3_1x4": {
-      "e2e_ms": 15.165,
-      "compute_ms": 10.588,
+      "e2e_ms": 11.055,
+      "compute_ms": 7.978,
       "rss_mib": 1.67
     },
     "c_neon_mt": {
-      "e2e_ms": 5.637,
-      "compute_ms": 1.672,
-      "rss_mib": 1.95
+      "e2e_ms": 4.223,
+      "compute_ms": 1.244,
+      "rss_mib": 1.97
     },
     "python_numpy": {
-      "e2e_ms": 57.995,
-      "compute_ms": 10.303,
-      "rss_mib": 82.39
+      "e2e_ms": 49.705,
+      "compute_ms": 9.493,
+      "rss_mib": 82.3
     }
   },
   "mpdta_bjs24": {
     "silicon_arm64": {
-      "e2e_ms": 4.109,
-      "compute_ms": 0.248,
+      "e2e_ms": 3.618,
+      "compute_ms": 0.214,
       "rss_mib": 1.52
     },
     "c_neon_4x4": {
-      "e2e_ms": 4.529,
-      "compute_ms": 0.2,
+      "e2e_ms": 3.377,
+      "compute_ms": 0.182,
       "rss_mib": 1.55
     },
     "c_o3_1x4": {
-      "e2e_ms": 3.818,
-      "compute_ms": 0.201,
+      "e2e_ms": 3.225,
+      "compute_ms": 0.184,
       "rss_mib": 1.55
     },
     "c_neon_mt": {
-      "e2e_ms": 3.884,
-      "compute_ms": 0.203,
-      "rss_mib": 1.56
+      "e2e_ms": 3.255,
+      "compute_ms": 0.182,
+      "rss_mib": 1.55
     },
     "python_numpy": {
-      "e2e_ms": 48.228,
-      "compute_ms": 1.203,
-      "rss_mib": 30.06
+      "e2e_ms": 39.962,
+      "compute_ms": 1.029,
+      "rss_mib": 30.16
     }
   },
   "baci_wto_60k_drimp_b9999": {
     "silicon_arm64": {
-      "e2e_ms": 77.807,
-      "compute_ms": 72.842,
+      "e2e_ms": 56.89,
+      "compute_ms": 52.222,
       "rss_mib": 6.38
     },
     "c_neon_4x4": {
-      "e2e_ms": 67.177,
-      "compute_ms": 62.789,
+      "e2e_ms": 57.696,
+      "compute_ms": 53.741,
       "rss_mib": 6.44
     },
     "c_o3_1x4": {
-      "e2e_ms": 245.832,
-      "compute_ms": 241.403,
+      "e2e_ms": 223.489,
+      "compute_ms": 219.744,
       "rss_mib": 6.44
     },
     "c_neon_mt": {
-      "e2e_ms": 29.207,
-      "compute_ms": 24.997,
-      "rss_mib": 7.45
+      "e2e_ms": 26.539,
+      "compute_ms": 22.636,
+      "rss_mib": 7.47
     },
     "python_numpy": {
-      "e2e_ms": 132.328,
-      "compute_ms": 79.705,
-      "rss_mib": 345.33
+      "e2e_ms": 130.941,
+      "compute_ms": 83.854,
+      "rss_mib": 345.34
     }
   }
 }

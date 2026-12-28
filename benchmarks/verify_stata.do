@@ -13,12 +13,13 @@ timer clear 1
 timer on 1
 csdid lemp lpop, ivar(countyreal) time(year) gvar(first_treat) method(drimp) wboot reps(9999) rseed(42)
 estat simple
+matrix M_SIMP = r(table)
 estat event
 timer off 1
 timer list 1
 
-display "MPDTA_DRIMP_SIMPLE_B=" %21.17f r(table)[1,1]
-display "MPDTA_DRIMP_SIMPLE_SE=" %21.17f r(table)[2,1]
+display "MPDTA_DRIMP_SIMPLE_B=" %21.17f M_SIMP[1,1]
+display "MPDTA_DRIMP_SIMPLE_SE=" %21.17f M_SIMP[2,1]
 
 * BJS (2024) imputation DiD on mpdta
 use "`mpdta_path'", clear

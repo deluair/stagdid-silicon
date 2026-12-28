@@ -269,6 +269,7 @@ static int run_bjs(
     for (size_t i = 0; i < N; i++) {
         if (cnt_i[i] == 0) return 6;
     }
+    if (max_e < 0 || (uint64_t)max_e >= (uint64_t)max_es_cap) return 5;
 
     double last_diff = 0.0;
     for (int iter = 0; iter < 500; iter++) {
@@ -278,6 +279,7 @@ static int run_bjs(
             for (size_t t = 0; t < T; t++) if (unt[t * N + i]) s += Y[t * N + i] - lam[t];
             double na = s / (double)cnt_i[i];
             double d = fabs(na - alpha[i]);
+            if (!isfinite(d)) return 7;
             if (d > max_diff) max_diff = d;
             alpha[i] = na;
         }
@@ -287,6 +289,7 @@ static int run_bjs(
             for (size_t i = 0; i < N; i++) if (unt[t * N + i]) s += Y[t * N + i] - alpha[i];
             double nl = s / (double)cnt_t[t];
             double d = fabs(nl - lam[t]);
+            if (!isfinite(d)) return 7;
             if (d > max_diff) max_diff = d;
             lam[t] = nl;
         }
@@ -296,7 +299,7 @@ static int run_bjs(
         last_diff = max_diff;
         if (max_diff < 1e-14) break;
     }
-    if (last_diff >= 1e-10) return 7;
+    if (!(last_diff < 1e-10)) return 7;
 
     double sum_all = 0.0;
     for (size_t t = 0; t < T; t++) {
@@ -358,6 +361,7 @@ static int run_bjs(
                 for (size_t t = 0; t < T; t++) if (unt[t * N + i]) s += b_w[t];
                 double na = (rhs_i[i] - s) / (double)cnt_i[i];
                 double d = fabs(na - a_w[i]);
+                if (!isfinite(d)) return 7;
                 if (d > md) md = d;
                 a_w[i] = na;
             }
@@ -367,6 +371,7 @@ static int run_bjs(
                 for (size_t i = 0; i < N; i++) if (unt[t * N + i]) s += a_w[i];
                 double nb = (rhs_t[t] - s) / (double)cnt_t[t];
                 double d = fabs(nb - b_w[t]);
+                if (!isfinite(d)) return 7;
                 if (d > md) md = d;
                 b_w[t] = nb;
             }
@@ -376,7 +381,7 @@ static int run_bjs(
             w_last_diff = md;
             if (md < 1e-14) break;
         }
-        if (w_last_diff >= 1e-10) return 7;
+        if (!(w_last_diff < 1e-10)) return 7;
         double var_sum = 0.0;
         for (size_t i = 0; i < N; i++) {
             double sc = 0.0;
@@ -432,6 +437,13 @@ int main(int argc, char **argv) {
     const int64_t *g_unit = (const int64_t *)p; p += N * sizeof(int64_t);
     const double *Y = (const double *)p; p += T * N * sizeof(double);
     const double *X = (const double *)p;
+
+    for (size_t i = 0; i < T * N; i++) {
+        if (!isfinite(Y[i])) { munmap(mem, (size_t)st.st_size); return 6; }
+    }
+    for (size_t i = 0; i < K * N; i++) {
+        if (!isfinite(X[i])) { munmap(mem, (size_t)st.st_size); return 6; }
+    }
 
     uint64_t est = flags & 3ULL, notyet = (flags >> 2) & 1ULL, boot_type = (flags >> 3) & 1ULL;
     if (est == 3) {
@@ -597,12 +609,14 @@ int main(int argc, char **argv) {
                     double maxs = 0.0;
                     for (int a = 0; a < P_dim; a++) {
                         gamma[a] += step[a];
-                        if (fabs(step[a]) > maxs) maxs = fabs(step[a]);
+                        double ad = fabs(step[a]);
+                        if (!isfinite(ad)) return 7;
+                        if (ad > maxs) maxs = ad;
                     }
                     last_maxs = maxs;
                     if (maxs < 1e-13) break;
                 }
-                if (last_maxs >= 1e-10) return 7;
+                if (!(last_maxs < 1e-10)) return 7;
                 double sum_wC = 0.0, XtWX[256] = {0}, XtWy[16] = {0}, beta[16] = {0};
                 for (size_t i = 0; i < N; i++) {
                     if (!C_ind[i]) { w_ipt[i] = 0.0; continue; }
@@ -668,7 +682,10 @@ int main(int argc, char **argv) {
         int64_t e = cell_t[m] - cell_g[m];
         int found = 0;
         for (size_t j = 0; j < n_es; j++) if (es_vals[j] == e) { found = 1; break; }
-        if (!found) es_vals[n_es++] = e;
+        if (!found) {
+            if (n_es >= max_es_cap) return 5;
+            es_vals[n_es++] = e;
+        }
     }
     for (size_t i = 0; i < n_es; i++)
         for (size_t j = i + 1; j < n_es; j++)
